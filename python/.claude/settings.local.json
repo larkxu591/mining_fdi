@@ -1,0 +1,7 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(python \"2.model_r2_MAE_RMSE.py\")"
+    ]
+  }
+}

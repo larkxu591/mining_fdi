@@ -1,0 +1,609 @@
+---
+title: "Figure 1c and 1d"
+output: html_notebook
+note: This file is used to first calculate  HHI before FDI and HHI after FDI and calculate contributions of MSP and Non_MSP. And then plot Figure 1c and 1d. The Figure 1a and 1b are created by python
+---
+
+
+```{r}
+library(dplyr)
+library(readr)
+library(tidyr)
+library(here)
+library(tidyverse)
+library(patchwork)
+```
+
+
+# calculate HHI before FDI
+```{r}
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+
+folder_path <- "..\\..\\Data\\temp\\3.Calculate_HHI\\Before_HHI"
+file_list <- list.files(path = folder_path, pattern = "\\.csv$", full.names = TRUE)
+
+
+for (file in file_list) {
+
+  df <- read.csv(file)
+
+  file_name <- basename(file)
+  metal_name <- sub("_.*", "", file_name)
+
+  hhi_value <- sum(df$Share^2, na.rm = TRUE)
+  
+   assign(paste0("HHI_", metal_name), hhi_value)
+  
+  cat(paste0("HHI_", metal_name, " = "), round(hhi_value, 4), "\n")
+}
+```
+
+# calculate HHI after FDI
+```{r}
+ # Path setting
+  before_dir <- "..\\..\\Data\\temp\\3.Calculate_HHI\\Before_HHI"
+  after_dir  <- "..\\..\\Data\\temp\\3.Calculate_HHI\\After_HHI"
+  output_dir <- "..\\..\\Data\\temp\\3.Calculate_HHI\\Results"
+  
+  # Obtain the list of all files in the "After" folder
+  # Assume the file name format is as follows: zn_after_fdi.csv, al_after_fdi.csv
+  after_files <- list.files(after_dir, pattern = "\\.csv$", full.names = TRUE)
+  after_files
+  
+  # Start circulation for each mineral
+  for (after_path in after_files) {
+    
+    # Get mineral name
+    file_name <- basename(after_path)
+
+    metal_name <- str_split(file_name, "_")[[1]][1]
+    
+    cat("\n processing metal:", metal_name, "...\n")
+    
+  # Read the corresponding "Before" file
+  # Match the files in the "Before" folder that start with the name of this metal
+    before_path <- list.files(before_dir, pattern = paste0("^", metal_name, "_"), full.names = TRUE)
+    
+    if (length(before_path) == 0) {
+      warning(paste("can not find the Before file:", metal_name))
+      next 
+    }
+    
+    before <- read_csv(before_path, show_col_types = FALSE)
+    after  <- read_csv(after_path, show_col_types = FALSE)
+    
+    # Core logic
+    
+    # 1.Count the project situation of each location
+    location_stats <- after %>%
+      group_by(location) %>%
+      summarise(
+        total_projects = n(),
+        projects_fdi = sum(fdi),
+        .groups = "drop"
+      )
+    
+    # 2.Calculate the share that location has reserved for itself
+    location_keep <- after %>%
+      group_by(location) %>%
+      summarise(keep_projects = sum(fdi == 0), total_projects = n(), .groups = "drop") %>%
+      left_join(before, by = c("location" = "Country")) %>%
+      mutate(
+        Share_keep = ifelse(is.na(Share), 0.00001, Share) * (keep_projects / total_projects)
+      ) %>%
+      dplyr::select(Country = location, Share_keep)
+    
+    # 3. Calculate the share obtained from the investment
+    ownership_global <- after %>%
+      filter(fdi == 1) %>%
+      group_by(location, owner_country) %>%
+      summarise(owner_projects = n(), .groups = "drop") %>%
+      left_join(location_stats, by = "location") %>%
+      left_join(before, by = c("location" = "Country")) %>%
+      mutate(
+        Share = replace_na(Share, 0.00001),
+        global_share = Share * (owner_projects / total_projects)
+      )
+    
+    FDI_gain <- ownership_global %>%
+      group_by(owner_country) %>%
+      summarise(Share_gain = sum(global_share, na.rm = TRUE), .groups = "drop") %>%
+      rename(Country = owner_country)
+    
+    # 4. combine all shares
+    all_countries <- union(before$Country, union(location_keep$Country, FDI_gain$Country))
+    
+    after_fdi_full <- data.frame(Country = all_countries) %>%
+      left_join(location_keep, by = "Country") %>%
+      mutate(Share_keep = replace_na(Share_keep, 0)) %>%
+      left_join(FDI_gain, by = "Country") %>%
+      mutate(Share_gain = replace_na(Share_gain, 0)) %>%
+      left_join(before, by = "Country") %>%
+      mutate(
+        # If there is no participation of FDI, retain the original Share
+        Share = ifelse((Share_keep + Share_gain) == 0, Share, Share_keep + Share_gain),
+        Share = replace_na(Share, 0)
+      ) %>%
+      dplyr::select(Country, Share)
+    
+    # 5. normalization
+    after_fdi_full <- after_fdi_full %>%
+      mutate(Share = Share / sum(Share))
+    
+    # output
+    output_file <- file.path(output_dir, paste0("share_fdi_", metal_name, ".csv"))
+    write_csv(after_fdi_full, output_file)
+    
+    # Calculate and print HHI
+    HHI_after <- sum(after_fdi_full$Share^2)
+    cat(paste0(">>> HHI_after_", metal_name, " = "), round(HHI_after, 6), "\n")
+    
+  }
+```
+
+# Calculate distribution of MSP and non-MSP country
+```{r}
+  before_dir <- "..\\..\\Data\\temp\\3.Calculate_HHI\\Before_HHI"
+  after_dir  <- "..\\..\\Data\\temp\\3.Calculate_HHI\\After_HHI"
+  output_dir <- "..\\..\\Data\\temp\\3.Calculate_HHI\\Decomposition_Results"
+  
+  
+  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+  
+  after_files <- list.files(after_dir, pattern = "\\.csv$", full.names = TRUE)
+
+  summary_list <- list()
+  
+  for (after_path in after_files) {
+    
+    # A. Extract the metal names and match with the "Before" file
+    file_name <- basename(after_path)
+    metal_name <- str_split(file_name, "_")[[1]][1]
+    
+    before_path <- list.files(before_dir, pattern = paste0("^", metal_name, "_"), full.names = TRUE)
+    if (length(before_path) == 0) next
+    
+    cat("\n>>> processing metal:", metal_name)
+    
+    before <- read_csv(before_path, show_col_types = FALSE)
+    after  <- read_csv(after_path, show_col_types = FALSE)
+
+  # B.Calculate the post-FDI share
+    location_stats <- after %>%
+      group_by(location) %>%
+      summarise(total_projects = n(), projects_fdi = sum(fdi), .groups = "drop")
+    
+    location_keep <- after %>%
+      group_by(location) %>%
+      summarise(keep_projects = sum(fdi == 0), total_projects = n(), .groups = "drop") %>%
+      left_join(before, by = c("location" = "Country")) %>%
+      mutate(Share_keep = replace_na(Share, 0.0001) * (keep_projects / total_projects)) %>%
+      dplyr::select(Country = location, Share_keep)
+    
+    FDI_gain <- after %>%
+      filter(fdi == 1) %>%
+      group_by(location, owner_country) %>%
+      summarise(owner_projects = n(), .groups = "drop") %>%
+      left_join(location_stats, by = "location") %>%
+      left_join(before, by = c("location" = "Country")) %>%
+      mutate(Share = replace_na(Share, 0.0001),
+             global_share = Share * (owner_projects / total_projects)) %>%
+      group_by(owner_country) %>%
+      summarise(Share_gain = sum(global_share, na.rm = TRUE), .groups = "drop") %>%
+      rename(Country = owner_country)
+    
+    all_countries <- union(before$Country, union(location_keep$Country, FDI_gain$Country))
+    
+    after_fdi_full <- data.frame(Country = all_countries) %>%
+      left_join(location_keep, by = "Country") %>%
+      left_join(FDI_gain, by = "Country") %>%
+      left_join(before, by = "Country") %>%
+      mutate(
+        Share_keep = replace_na(Share_keep, 0),
+        Share_gain = replace_na(Share_gain, 0),
+        # 份额合并逻辑
+        Share_after = ifelse((Share_keep + Share_gain) == 0, Share, Share_keep + Share_gain),
+        Share_after = replace_na(Share_after, 0)
+      ) %>%
+      mutate(Share_after = Share_after / sum(Share_after)) %>% # 归一化
+      dplyr::select(Country, Share_after)
+
+    # C.HHI Contribution Decomposition (MSP vs NONMSP)
+    
+    # 1. Establish the MSP mapping relationship
+    msp_mapping <- bind_rows(
+      after %>% dplyr::select(Country = location, is_msp),
+      after %>% dplyr::select(Country = owner_country, is_msp)
+    ) %>% distinct(Country, .keep_all = TRUE)
+    
+    # 2. Prepare the wide table for decomposition
+    hhi_analysis_df <- after_fdi_full %>%
+      left_join(before %>% rename(Share_before = Share), by = "Country") %>%
+      mutate(Share_before = replace_na(Share_before, 0)) %>%
+      mutate(Delta_Share = Share_after - Share_before) %>%
+      left_join(msp_mapping, by = "Country") %>%
+      mutate(MSP_Group = ifelse(is_msp == 1 & !is.na(is_msp), "MSP", "NONMSP"))
+    
+    # 3. Calculate the linear term and the second-order term 
+    decomposition <- hhi_analysis_df %>%
+      group_by(MSP_Group) %>%
+      summarise(
+        Linear_Contrib = sum(2 * Share_before * Delta_Share, na.rm = TRUE),
+        Second_Order_Contrib = sum(Delta_Share^2, na.rm = TRUE),
+        .groups = "drop"
+      ) %>%
+      mutate(
+        Total_Group_Contrib = Linear_Contrib + Second_Order_Contrib,
+        Metal = metal_name
+      )
+    
+    print(decomposition)
+    
+    write_csv(decomposition, file.path(output_dir, paste0(metal_name, "_decomposition.csv")))
+    
+    summary_list[[metal_name]] <- decomposition
+  }
+```
+
+
+```{r}
+  # D. Summarize all metal results
+  final_summary <- bind_rows(summary_list)
+  write_csv(final_summary, file.path(output_dir, "All_Metals_HHI_Decomposition.csv"))
+  
+  cat("\n All the metals have been processed and the results have been saved to:", output_dir)
+  str(final_summary)
+  summary(final_summary)
+  print(head(final_summary))
+```
+
+# Figure 1d
+```{r}
+
+library(ggplot2)
+library(readr)
+library(dplyr)
+library(tidyr)
+library(patchwork)
+
+
+df2 <- read_csv("..\\..\\Data\\use\\1.Description\\1.Global_distribution\\3.HHI_before_after.csv")
+str(df2)
+summary(df2)
+print(head(df2))
+  
+df2 <- df2 %>%
+  mutate(Mine = as.character(Mine)) %>%
+  arrange(Before_FDI_HHI) %>%
+  mutate(Mine = factor(Mine, levels = unique(Mine)))
+
+wf <- bind_rows(
+  df2 %>% transmute(Mine, grp = "Before HHI", start = 0, end = Before_FDI_HHI),
+  df2 %>% transmute(Mine, grp = "MSP contribution",
+                    start = Before_FDI_HHI, end = Before_FDI_HHI + msp_contribution),
+  df2 %>% transmute(Mine, grp = "NonMSP contribution",
+                    start = Before_FDI_HHI + msp_contribution,
+                    end   = Before_FDI_HHI + msp_contribution + nonmsp_contribution)
+) %>%
+  mutate(
+    grp  = factor(grp, levels = c("Before HHI","MSP contribution","NonMSP contribution","After HHI")),
+    xmin = pmin(start, end),
+    xmax = pmax(start, end),
+    y    = as.numeric(Mine)
+  )
+
+after <- df2 %>%
+  transmute(Mine, grp = "After HHI", start = 0, end = After_FDI_HHI) %>%
+  mutate(
+    grp  = factor(grp, levels = c("Before HHI","MSP contribution","NonMSP contribution","After HHI")),
+    xmin = pmin(start, end),
+    xmax = pmax(start, end),
+    y    = as.numeric(Mine)
+  )
+
+bar_h <- 0.21
+gap   <- 0.14
+offsets <- tibble(
+  grp = factor(c("Before HHI","MSP contribution","NonMSP contribution","After HHI"),
+               levels = c("Before HHI","MSP contribution","NonMSP contribution","After HHI")),
+  off = c(1.5, 0.5, -0.5, -1.5) * gap
+)
+
+wf2 <- wf    %>% left_join(offsets, by = "grp") %>% mutate(y0 = y + off)
+af2 <- after %>% left_join(offsets, by = "grp") %>% mutate(y0 = y + off)
+
+p_right <- ggplot() +
+  geom_rect(
+    data = bind_rows(wf2, af2),
+    aes(xmin = xmin, xmax = xmax,
+        ymin = y0 - bar_h/2, ymax = y0 + bar_h/2,
+        fill = grp),
+    color = NA
+  ) +
+  scale_fill_manual(
+    values = c(
+      `Before HHI` = "#08306B",          # 深蓝
+      `MSP contribution` = "#8B4513",    # 橙色
+      `NonMSP contribution` = "#FF7F0E", # 棕色
+      `After HHI` = "#4292C6" ),           # 浅蓝 
+    labels = c(
+      "Before HHI" = "HHI(Pre-FDI)",
+      "MSP contribution" = "MSP contribution",
+      "NonMSP contribution" = "Non-MSP contribution",
+      "After HHI" = "HHI(Post-FDI)"),
+    breaks = c("Before HHI","MSP contribution","NonMSP contribution","After HHI"))+
+  scale_y_continuous(
+    breaks = seq_along(levels(df2$Mine)),
+    labels = levels(df2$Mine),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  labs(x = "HHI Value", y = NULL, fill = NULL)  
+
+p_right
+```
+
+
+# Figure 1c
+
+# Data collection
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(purrr)
+library(writexl)
+
+
+options(readxl.show_guess_warning = FALSE)
+options(warn = -1)
+
+folder_path <- "..//..//Data//temp//1.Mine_data"
+
+# Get all xls files
+file_list <- list.files(
+  path = folder_path,
+  pattern = "\\.xls$",
+  full.names = TRUE
+)
+
+# Define processing function
+process_file <- function(file_path){
+  
+  # Get Mine type
+  mine_type <- basename(file_path) %>%
+    str_split("\\+") %>%
+    .[[1]] %>%
+    .[1]
+  
+  df <- suppressWarnings(read_excel(file_path))
+  
+  df_selected <- df %>%
+    dplyr::select(
+      `Property Name...1`,
+      `Owner Name`,
+      `Owner Country/Region`,
+      Owner2_Name, Owner2_Country,
+      Owner3_Name, Owner3_Country,
+      Owner4_Name, Owner4_Country,
+      Owner5_Name, Owner5_Country,
+      is_FDI,
+      `Country / Region Name`
+    )
+  
+  # Add Mine Type
+  df_selected <- df_selected %>%
+    mutate(Mine_Type = mine_type)
+  
+  return(df_selected)
+}
+
+df_all <- map_dfr(file_list, process_file)
+
+write_xlsx(
+  df_all,
+  "..\\..\\Data\\use\\1.Description\\1.Global_distribution\\merged_mine_fdi_data.xlsx"
+)
+
+dim(df_all)
+
+```
+
+# Plot Figure 1c
+```{r}
+
+library(dplyr)
+library(readxl)
+library(tidyr)
+library(ggplot2)
+library(stringr)
+library(scales)
+
+
+df <- read_excel("..//..//Data//use//1.Description//1.Global_distribution//merged_mine_fdi_data.xlsx")
+
+# Define MSP country
+
+msp_countries <- c(
+  "Australia","Canada","Finland","France","Germany","India",
+  "Italy","Japan","Norway","South Korea","Sweden",
+  "United Kingdom","USA","Estonia"
+)
+
+# Transfer table
+
+df_long <- df %>%
+  pivot_longer(
+    cols = matches("Owner[0-9]*_Name|Owner Name"),
+    names_to = "owner_col",
+    values_to = "owner_name"
+  ) %>%
+  mutate(
+    owner_id = str_extract(owner_col, "[0-9]+"),
+    owner_id = ifelse(is.na(owner_id), "1", owner_id)
+  ) %>%
+  mutate(
+    country_col = ifelse(owner_id == "1",
+                         "Owner Country/Region",
+                         paste0("Owner", owner_id, "_Country"))
+  ) %>%
+  rowwise() %>%
+  mutate(
+    owner_country = get(country_col)
+  ) %>%
+  ungroup() %>%
+  filter(!is.na(owner_name), owner_name != "")
+
+
+df_long <- df_long %>%
+  mutate(
+    is_msp = ifelse(owner_country %in% msp_countries, 1, 0)
+  )
+
+fdi_share <- df %>%
+  group_by(Mine_Type) %>%
+  summarise(
+    fdi_ratio = mean(is_FDI == 1, na.rm = TRUE)
+  )
+
+# Only contain FDI samples
+df_fdi_long <- df_long %>%
+  filter(is_FDI == 1)
+
+mine_type_class <- df_fdi_long %>%
+  group_by(`Property Name`, Mine_Type) %>%
+  summarise(
+    has_msp = any(is_msp == 1),
+    has_non = any(is_msp == 0),
+    total_owner = n(),
+    msp_count = sum(is_msp == 1),
+    non_count = sum(is_msp == 0),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    type = case_when(
+      has_msp & !has_non ~ "Only MSP",
+      !has_msp & has_non ~ "Only non-MSP",
+      TRUE ~ "Mixed"
+    ),
+    msp_share = msp_count / total_owner,
+    non_share = non_count / total_owner
+  )
+
+
+# Summarize by mineral type
+
+result <- mine_type_class %>%
+  group_by(Mine_Type) %>%
+summarise(
+    only_msp  = mean(type == "Only MSP"),
+    only_non  = mean(type == "Only non-MSP"),
+    mixed     = mean((type == "Mixed") * (msp_share + non_share)),
+    .groups = "drop"
+)
+
+# FDI 占比Combine FDI share
+
+plot_data <- result %>%
+  left_join(fdi_share, by = "Mine_Type") %>%
+  mutate(
+    only_msp = only_msp * fdi_ratio,
+    only_non = only_non * fdi_ratio,
+    mixed    = mixed * fdi_ratio
+  )
+
+
+plot_long <- plot_data %>%
+  pivot_longer(
+    cols = c(only_msp, only_non, mixed),
+    names_to = "type",
+    values_to = "value"
+  )
+
+
+
+plot_long <- plot_long %>%
+  group_by(Mine_Type) %>%
+  mutate(total = sum(value)) %>%
+  ungroup() %>%
+  mutate(Mine_Type = reorder(Mine_Type, total),
+    type = factor(type, levels = c("mixed", "only_non", "only_msp")))
+
+p_left <- ggplot(plot_long, aes(
+  y = Mine_Type,
+  x = value,
+  fill = type
+)) +
+  geom_bar(stat = "identity") +
+  geom_text(
+    data = plot_long %>%
+      group_by(Mine_Type) %>%
+      summarise(total = sum(value)),
+    aes(
+      x = total,
+      y = Mine_Type,
+      label = scales::percent(total, accuracy = 0.1)
+    ),
+    inherit.aes = FALSE,
+    hjust = -0.2,
+    size = 5
+  )+
+  scale_x_continuous(
+    labels = scales::percent_format(),
+    expand = expansion(mult = c(0, 0.12))
+  )+
+scale_fill_manual(
+    values = c(
+      "only_msp" = "#4682B4",
+      "only_non" = "#FFC0CB",
+      "mixed"    = "#EFB669"   # 一个区分度大的颜色，比如紫色
+    ),
+    labels = c(
+      "only_msp" = "Only MSP",
+      "only_non" = "Only non-MSP",
+      "mixed"    = "Mixed"
+    )
+) +
+  theme_minimal(base_size = 16) +
+  theme(axis.text.x = element_text(color = "black"),
+        axis.text.y = element_text(color = "black"),
+    panel.grid = element_blank(),   # ❌去掉网格线
+    panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8),
+    legend.position = "bottom"
+    )+
+  labs(
+    x = "FDI Share",
+    y = "Mine Type",
+    fill = NULL
+  )
+print(plot_data)
+p_left
+
+    
+```
+
+# Combination Figure 1c and 1d
+```{r}
+
+theme_pub <- function(base_size = 15) {
+  theme_minimal(base_size = base_size) +
+    theme(
+      panel.grid = element_blank(),
+      panel.border = element_rect(color = "black", fill = NA, linewidth = 1),
+      axis.title = element_text(color = "black",size = 16),
+      axis.text  = element_text(color = "black",size = 16),
+      legend.position = "bottom",
+          axis.text.y = element_text(size=16),
+          axis.text.x = element_text(size=16),
+                legend.text = element_text(size = 16),
+          legend.title = element_blank(),
+    )}
+  
+
+combined <- p_left + p_right +
+  plot_layout(ncol = 2, widths = c(1, 1), guides = "collect") &
+  theme_pub()
+combined
+ggsave("..\\..\\Results\\Figures\\3.FDI_left_HHI_right_combined.jpg",
+       plot = combined, width = 15, height = 5.2, dpi = 500)
+```
+

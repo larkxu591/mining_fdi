@@ -1,0 +1,657 @@
+---
+title: clustering analysis"
+output: html_notebook
+note: This file is used to do the clustering analysis to 
+see which type of host country they would like to invest and generate Figure 3a.
+---
+
+# clustering analysis
+```{r}
+library(dplyr)
+library(ggplot2)
+library(FactoMineR)
+library(factoextra)
+library(tidyr)
+
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- read.csv("..\\..\\Data\\use\\2.Model\\4.Clustering_analysis\\fdi-host-kmeans1.csv")
+str(data)
+summary(data)
+dim(data)
+print(head(data)) 
+
+data_filled <- data %>%
+  mutate(across(where(is.numeric), ~ ifelse(is.na(.), mean(., na.rm = TRUE), .)))
+
+write.csv(data_filled, "..\\..\\Data\\use\\2.Model\\4.Clustering_analysis\\fdi-host-kmeans2.csv",   row.names = FALSE)
+
+
+# Feature Table S4 (for host-country clustering)
+df <- read.csv("..\\..\\Data\\use\\2.Model\\4.Clustering_analysis\\fdi-host-kmeans2.csv" , fileEncoding = "GBK",
+  stringsAsFactors = FALSE)
+
+features <- c( "GDP_host",
+               "EconomicFreedom_host",
+               "Governance_host",
+               "GeopoliticalRisk_host", 
+               "Natural.Resource.Rent_host", 
+               "PolicyIntensity_host", 
+               "Demand_host", 
+               "Reserve.Share_host")
+
+# calculate average feature value of Host Country 
+host_country_avg <- df %>%
+  group_by(host_country) %>%
+  summarise(across(all_of(features), mean, .names = "avg_{.col}"))
+
+ head(host_country_avg)
+ dim(host_country_avg) 
+
+ 
+ # clustering
+ 
+ host_features <- paste0("avg_", features) 
+ data_host_clust <- host_country_avg[, host_features]
+ data_host_scaled <- scale(data_host_clust)
+ 
+
+ dist_mat_host <- dist(data_host_scaled, method = "euclidean")
+ hclust_res_host <- hclust(dist_mat_host, method = "ward.D2")
+ 
+ K <- 3 
+ host_country_avg$Host_Cluster <- cutree(hclust_res_host, k = K)
+ host_country_avg$Host_Cluster <- as.factor(host_country_avg$Host_Cluster)
+ 
+ cluster_country_list <- host_country_avg %>%
+   arrange(Host_Cluster, host_country) %>%
+   group_by(Host_Cluster) %>%
+   summarise(
+     Countries = paste(host_country, collapse = ", "),
+     .groups = "drop"
+   )
+ 
+ print(cluster_country_list, n = Inf, width = Inf)
+ 
+ 
+ # define hosty-country type
+ host_cluster_summary <- host_country_avg %>%
+   group_by(Host_Cluster) %>%
+   summarise(across(all_of(host_features), mean, .names = "mean_{.col}"))
+ print(host_cluster_summary, n = Inf, width = Inf)
+ 
+ # Map back to the original investment sample
+
+df <- df %>%
+  mutate(host_country = trimws(host_country))
+
+host_cluster_map <- host_country_avg %>%
+  mutate(host_country = trimws(host_country)) %>%
+  select(host_country, Host_Cluster)
+
+df_valid <- df %>%
+  select(-matches("^Host_Cluster")) %>%
+  left_join(host_cluster_map, by = "host_country") %>%
+  filter(!is.na(Host_Cluster)) %>%
+  mutate(
+    home_is_msp = factor(
+      home_is_msp,
+      levels = c(0, 1),
+      labels = c("Non-MSP", "MSP")
+    ),
+    Host_Cluster = factor(
+      Host_Cluster,
+      levels = c(1, 2, 3),
+      labels = c("Cluster 1", "Cluster 2", "Cluster 3")
+    )
+  )
+
+print(names(df_valid))
+print(table(df_valid$Host_Cluster, useNA = "ifany"))
+
+# chi-square test
+tab_all <- table(df_valid$home_is_msp, df_valid$Host_Cluster)
+
+print("Full sample contingency table:")
+print(tab_all)
+
+print("Row percentages (%):")
+print(round(prop.table(tab_all, margin = 1) * 100, 1))
+
+print("Column percentages (%):")
+print(round(prop.table(tab_all, margin = 2) * 100, 1))
+
+chi_all <- chisq.test(tab_all, correct = FALSE)
+
+print("Chi-square test for full 2 × 3 table:")
+print(chi_all)
+
+print("Expected counts:")
+print(round(chi_all$expected, 2))
+
+print("Standardized residuals:")
+print(round(chi_all$stdres, 2))
+
+# Cramer's V
+cramer_v <- function(tab) {
+  chi <- suppressWarnings(chisq.test(tab, correct = FALSE))
+  sqrt(as.numeric(chi$statistic) / (sum(tab) * (min(dim(tab)) - 1)))
+}
+
+cat("Cramer's V for full sample:", round(cramer_v(tab_all), 4), "\n")
+```
+
+# Since cluster 3 is like outelines, so delete Host Cluster 3 for robusterness check
+```{r}
+# ================================
+# Robustness check:
+# Excluding Host Cluster 3
+# ================================
+
+df_no_cluster3 <- df_valid %>%
+  filter(Host_Cluster != "Cluster 3") %>%
+  droplevels()
+
+tab_no_cluster3 <- table(
+  df_no_cluster3$home_is_msp,
+  df_no_cluster3$Host_Cluster
+)
+
+print("Contingency table excluding Host Cluster 3:")
+print(tab_no_cluster3)
+
+print("Row percentages excluding Host Cluster 3 (%):")
+print(round(prop.table(tab_no_cluster3, margin = 1) * 100, 1))
+
+chi_no_cluster3 <- chisq.test(tab_no_cluster3, correct = FALSE)
+
+print("Chi-square test excluding Host Cluster 3:")
+print(chi_no_cluster3)
+
+print("Expected counts:")
+print(round(chi_no_cluster3$expected, 2))
+
+print("Standardized residuals:")
+print(round(chi_no_cluster3$stdres, 2))
+
+cat("Cramer's V excluding Cluster 3:", round(cramer_v(tab_no_cluster3), 4), "\n")
+
+
+if (any(chi_no_cluster3$expected < 5)) {
+  print("Some expected counts are smaller than 5. Fisher's exact test is recommended:")
+  print(fisher.test(tab_no_cluster3))
+}
+```
+
+# Host Country clustering results (PCA plot)
+```{r}
+  library(FactoMineR)
+  library(factoextra)
+  library(ggplot2)
+  library(ggrepel)
+  library(dplyr)
+  
+  pca_res_host <- PCA(data_host_scaled, graph = FALSE)
+  pca_data_host <- data.frame(
+    Host_Country = host_country_avg$host_country,
+    Host_Cluster = host_country_avg$Host_Cluster,
+    Dim1 = pca_res_host$ind$coord[, 1],
+    Dim2 = pca_res_host$ind$coord[, 2]
+  )
+  # only display first 10 label
+pca_label_data <- pca_data_host %>%
+  group_by(Host_Cluster) %>%
+  slice_head(n = 10) %>%
+  ungroup()
+  # 3 clusters
+  cluster1 <- filter(pca_data_host, Host_Cluster == 1)
+  cluster2 <- filter(pca_data_host, Host_Cluster == 2)
+  cluster3 <- filter(pca_data_host, Host_Cluster == 3)
+  
+  # ======================
+  # Manually draw the Cluster3 ellipse (with only 2 samples)
+  # ======================
+  x3 <- cluster3$Dim1
+  y3 <- cluster3$Dim2
+  cx <- mean(x3)
+  cy <- mean(y3)
+  w <- diff(range(x3)) * 1.3
+  h <- diff(range(y3)) * 1.3
+  angle <- atan2(diff(y3), diff(x3)) * 180 / pi
+  
+  theta <- seq(0, 2*pi, length.out = 100)
+  el3_x <- cx + (w/2)*cos(theta)*cos(angle*pi/180) - (h/2)*sin(theta)*sin(angle*pi/180)
+  el3_y <- cy + (w/2)*cos(theta)*sin(angle*pi/180) + (h/2)*sin(theta)*cos(angle*pi/180)
+  el3_df <- data.frame(Dim1 = el3_x, Dim2 = el3_y)
+  
+ 
+  plot_pca_cluster <- ggplot() +
+    
+    # === Cluster 1 ===
+    geom_point(data = cluster1, aes(x = Dim1, y = Dim2, color = Host_Cluster), size = 1.1) +
+    stat_ellipse(data = cluster1, aes(x = Dim1, y = Dim2, color = Host_Cluster), linewidth = 0.6, show.legend = F) +
+    stat_ellipse(data = cluster1, aes(x = Dim1, y = Dim2, fill = Host_Cluster), geom = "polygon", alpha = 0.1, show.legend = F) +
+    
+    # === Cluster 2 ===
+    geom_point(data = cluster2, aes(x = Dim1, y = Dim2, color = Host_Cluster), size = 1.1) +
+    stat_ellipse(data = cluster2, aes(x = Dim1, y = Dim2, color = Host_Cluster), linewidth = 0.6, show.legend = F) +
+    stat_ellipse(data = cluster2, aes(x = Dim1, y = Dim2, fill = Host_Cluster), geom = "polygon", alpha = 0.1, show.legend = F) +
+    
+    # === Cluster 3
+    geom_point(data = cluster3, aes(x = Dim1, y = Dim2, color = Host_Cluster), size = 1.1) +
+    geom_polygon(data = el3_df, aes(x = Dim1, y = Dim2), fill = "darkgrey", alpha = 0.1, color = "darkgrey", linewidth = 0.6) +
+    
+    # label
+    geom_text_repel(data =pca_label_data,
+                    aes(x = Dim1, y = Dim2, label = Host_Country, color = Host_Cluster),
+                    size = 3.4, max.overlaps = 15, min.segment.length = 0, show.legend = FALSE) +
+    
+    # colour
+    scale_color_manual(values = c("1" = "#FFC0CB", "2" = "#4682B4", "3" = "darkgrey")) +
+    scale_fill_manual(values = c("1" = "#FFC0CB", "2" = "#4682B4", "3" = "darkgrey")) +
+    
+    # theme
+    labs(x = "Governance and development quality",
+         y = "Resource dependency and systematic risk",
+         color = "Host Cluster") +
+    theme_classic(base_size = 12) +
+    theme(panel.grid = element_blank(),
+          panel.border = element_rect(color = "black", fill = NA, linewidth = 0.7),
+          axis.line = element_blank(),
+          legend.position = c(0.85, 0.50),
+          legend.text = element_text(size = 14),
+          legend.title = element_text(size = 14),
+          axis.text = element_text(size = 14),
+          axis.text.y = element_text(size=13),
+          axis.text.x = element_text(size=13),
+          axis.title = element_text(size = 14))
+  
+  print(plot_pca_cluster)
+ 
+ ggsave("..\\..\\Results\\Figures\\10.kmeans-PCA.jpg",
+        plot = plot_pca_cluster, width = 6.3, height = 4.8, dpi = 300)
+```
+
+# plot PCA 
+
+```{r}
+library(FactoMineR)
+library(factoextra)
+library(ggplot2)
+library(ggrepel)
+library(dplyr)
+library(tidyr)
+library(scales)
+library(cowplot)
+
+# =========================================================
+# 1. PCA for host-country clusters
+# =========================================================
+
+pca_res_host <- PCA(data_host_scaled, graph = FALSE)
+
+pca_data_host <- data.frame(
+  Host_Country = host_country_avg$host_country,
+  Host_Cluster = as.character(host_country_avg$Host_Cluster),
+  Dim1 = pca_res_host$ind$coord[, 1],
+  Dim2 = pca_res_host$ind$coord[, 2]
+)
+
+# only display first 10 labels
+pca_label_data <- pca_data_host %>%
+  group_by(Host_Cluster) %>%
+  slice_head(n = 10) %>%
+  ungroup()
+
+# clusters
+cluster1 <- pca_data_host %>% filter(Host_Cluster == "1")
+cluster2 <- pca_data_host %>% filter(Host_Cluster == "2")
+cluster3 <- pca_data_host %>% filter(Host_Cluster == "3")
+
+
+x3 <- cluster3$Dim1
+y3 <- cluster3$Dim2
+
+cx <- mean(x3)
+cy <- mean(y3)
+
+w <- diff(range(x3)) * 1.35
+h <- diff(range(y3)) * 1.35
+
+w <- max(w, 0.35)
+h <- max(h, 0.35)
+
+angle <- atan2(diff(y3), diff(x3)) * 180 / pi
+theta <- seq(0, 2 * pi, length.out = 200)
+
+el3_x <- cx +
+  (w / 2) * cos(theta) * cos(angle * pi / 180) -
+  (h / 2) * sin(theta) * sin(angle * pi / 180)
+
+el3_y <- cy +
+  (w / 2) * cos(theta) * sin(angle * pi / 180) +
+  (h / 2) * sin(theta) * cos(angle * pi / 180)
+
+el3_df <- data.frame(
+  Dim1 = el3_x,
+  Dim2 = el3_y
+)
+
+# =========================================================
+# 3. PCA main plot
+# =========================================================
+
+plot_pca_cluster <- ggplot() +
+  
+  # Cluster 1
+  stat_ellipse(
+    data = cluster1,
+    aes(x = Dim1, y = Dim2, fill = Host_Cluster),
+    geom = "polygon",
+    alpha = 0.10,
+    show.legend = FALSE
+  ) +
+  stat_ellipse(
+    data = cluster1,
+    aes(x = Dim1, y = Dim2, color = Host_Cluster),
+    linewidth = 0.6,
+    show.legend = FALSE
+  ) +
+  geom_point(
+    data = cluster1,
+    aes(x = Dim1, y = Dim2, color = Host_Cluster),
+    size = 1.1
+  ) +
+  
+  # Cluster 2
+  stat_ellipse(
+    data = cluster2,
+    aes(x = Dim1, y = Dim2, fill = Host_Cluster),
+    geom = "polygon",
+    alpha = 0.10,
+    show.legend = FALSE
+  ) +
+  stat_ellipse(
+    data = cluster2,
+    aes(x = Dim1, y = Dim2, color = Host_Cluster),
+    linewidth = 0.6,
+    show.legend = FALSE
+  ) +
+  geom_point(
+    data = cluster2,
+    aes(x = Dim1, y = Dim2, color = Host_Cluster),
+    size = 1.1
+  ) +
+  
+  # Cluster 3
+  geom_polygon(
+    data = el3_df,
+    aes(x = Dim1, y = Dim2),
+    fill = "darkgrey",
+    alpha = 0.10,
+    color = "darkgrey",
+    linewidth = 0.6
+  ) +
+  geom_point(
+    data = cluster3,
+    aes(x = Dim1, y = Dim2, color = Host_Cluster),
+    size = 1.1
+  ) +
+  
+  # country label
+  geom_text_repel(
+    data = pca_labels,
+    aes(x = Dim1, y = Dim2, label = Host_Country, color = Host_Cluster),
+    size = 3.4,
+    max.overlaps = 20,
+    min.segment.length = 0,
+    show.legend = FALSE
+  ) +
+  
+  scale_color_manual(
+    values = c(
+      "1" = "#FFC0CB",
+      "2" = "#4682B4",
+      "3" = "darkgrey"
+    ),
+    labels = c(
+      "1" = "1",
+      "2" = "2",
+      "3" = "3"
+    )
+  ) +
+  scale_fill_manual(
+    values = c(
+      "1" = "#FFC0CB",
+      "2" = "#4682B4",
+      "3" = "darkgrey"
+    )
+  ) +
+  
+  labs(
+    x = "Governance and development quality",
+    y = "Resource dependency and systematic risk",
+    color = "Host Cluster"
+  ) +
+  
+  theme_classic(base_size = 12) +
+  theme(
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      color = "black",
+      fill = NA,
+      linewidth = 0.7
+    ),
+    axis.line = element_blank(),
+    legend.position = c(0.84, 0.64),
+    legend.justification = c(0.5, 0.5),
+    legend.text = element_text(size = 14),
+    legend.title = element_text(size = 14),
+    
+    axis.text = element_text(size = 14, color = "black"),
+    axis.text.y = element_text(size = 13, color = "black"),
+    axis.text.x = element_text(size = 13, color = "black"),
+    axis.title = element_text(size = 14, color = "black"),
+    
+    plot.margin = margin(10, 10, 10, 10)
+  )
+
+# =========================================================
+# Construct the ratio data of MSP / Non-MSP and Host Cluster
+# =========================================================
+
+df_pref <- df %>%
+  select(-matches("^Host_Cluster")) %>%
+  mutate(host_country = trimws(host_country)) %>%
+  left_join(
+    host_country_avg %>%
+      mutate(
+        host_country = trimws(host_country),
+        Host_Cluster = as.character(Host_Cluster)
+      ) %>%
+      select(host_country, Host_Cluster),
+    by = "host_country"
+  ) %>%
+  filter(!is.na(Host_Cluster), !is.na(home_is_msp)) %>%
+  mutate(
+    Home_Label = case_when(
+      as.character(home_is_msp) %in% c("1", "MSP", "msp", "TRUE", "True", "yes", "Yes") ~ "MSP",
+      as.character(home_is_msp) %in% c("0", "Non-MSP", "non-msp", "FALSE", "False", "no", "No") ~ "Non-MSP",
+      TRUE ~ NA_character_
+    ),
+    Home_Label = factor(Home_Label, levels = c("MSP", "Non-MSP")),
+    Host_Cluster = factor(
+      Host_Cluster,
+      levels = c("1", "2", "3"),
+      labels = c("Cluster 1", "Cluster 2", "Cluster 3")
+    )
+  ) %>%
+  filter(!is.na(Home_Label))
+
+table_msp_host_cluster <- table(df_pref$Home_Label, df_pref$Host_Cluster)
+
+print("Sample size cross-tabulation:")
+print(table_msp_host_cluster)
+
+print("Ratio (grouped by MSP / Non-MSP)：")
+print(round(prop.table(table_msp_host_cluster, margin = 1) * 100, 1))
+
+# =========================================================
+# manually control of stacking order and label position
+#  Order: Cluster 1 at the bottom -> Cluster 2 in the middle -> Cluster 3 at the top
+# =========================================================
+
+prop_df <- df_pref %>%
+  count(Home_Label, Host_Cluster, name = "n") %>%
+  complete(
+    Home_Label,
+    Host_Cluster = factor(
+      c("Cluster 1", "Cluster 2", "Cluster 3"),
+      levels = c("Cluster 1", "Cluster 2", "Cluster 3")
+    ),
+    fill = list(n = 0)
+  ) %>%
+  group_by(Home_Label) %>%
+  arrange(Home_Label, Host_Cluster, .by_group = TRUE) %>%
+  mutate(
+    Proportion = n / sum(n),
+    Label_Text = paste0(round(Proportion * 100, 1), "%"),
+    ymin = cumsum(lag(Proportion, default = 0)),
+    ymax = cumsum(Proportion),
+    ymid = (ymin + ymax) / 2
+  ) %>%
+  ungroup()
+
+
+bar_centers <- data.frame(
+  Home_Label = factor(c("MSP", "Non-MSP"), levels = c("MSP", "Non-MSP")),
+  x = c(1.00, 1.34)
+)
+
+prop_df <- prop_df %>%
+  left_join(bar_centers, by = "Home_Label")
+
+
+bar_width <- 0.24
+
+prop_df <- prop_df %>%
+  mutate(
+    xmin = x - bar_width / 2,
+    xmax = x + bar_width / 2,
+    label_y = ymid
+  )
+
+prop_df <- prop_df %>%
+  mutate(
+    label_y = case_when(
+      Home_Label == "Non-MSP" & Host_Cluster == "Cluster 3" ~ ymax - 0.022,
+      TRUE ~ label_y
+    )
+  )
+
+colors_palette_inset <- c(
+  "Cluster 1" = "#FFC0CB",
+  "Cluster 2" = "#4682B4",
+  "Cluster 3" = "darkgrey"
+)
+
+# =========================================================
+# 6. The vertical and elongated strip-shaped graph in the lower right corner inset
+# =========================================================
+
+plot_bar_inset <- ggplot() +
+  geom_rect(
+    data = prop_df,
+    aes(
+      xmin = xmin,
+      xmax = xmax,
+      ymin = ymin,
+      ymax = ymax,
+      fill = Host_Cluster
+    ),
+    color = "white",
+    linewidth = 0.25
+  ) +
+  geom_text(
+    data = prop_df,
+    aes(
+      x = x,
+      y = label_y,
+      label = Label_Text
+    ),
+    size = 2.35,
+   # fontface = "bold",
+    color = "black"
+  ) +
+  scale_fill_manual(values = colors_palette_inset) +
+  scale_x_continuous(
+    breaks = bar_centers$x,
+    labels = c("MSP", "Non-MSP"),
+    limits = c(0.84, 1.50),
+    expand = c(0, 0)
+  ) +
+  scale_y_continuous(
+    labels = percent_format(accuracy = 1),
+    breaks = c(0, 0.5, 1.0),
+    limits = c(0, 1),
+    expand = c(0, 0)
+  ) +
+  labs(
+    title = "Investment Preference",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_classic(base_size = 8) +
+  theme(
+    plot.title = element_text(
+      size = 8.8,
+     # face = "bold",
+      hjust = 0.5,
+      margin = margin(b = 3)
+    ),
+    axis.text.x = element_text(
+      size = 7.7,
+     # face = "bold",
+      color = "black",
+      margin = margin(t = 1)
+    ),
+    axis.text.y = element_text(
+      size = 7.0,
+      color = "black"
+    ),
+    axis.ticks.x = element_blank(),
+    axis.ticks.y = element_line(linewidth = 0.25),
+    axis.title = element_blank(),
+    axis.line = element_blank(),
+    panel.grid = element_blank(),
+    panel.border = element_rect(
+      color = "black",
+      fill = NA,
+      linewidth = 0.45
+    ),
+    legend.position = "none",
+    plot.margin = margin(4, 4, 4, 4)
+  )
+
+# =========================================================
+# combine main plot and inset
+# =========================================================
+
+plot_pca_cluster_with_bar <- ggdraw(plot_pca_cluster) +
+  draw_plot(
+    plot_bar_inset,
+    x = 0.68,      
+    y = 0.19,
+    width = 0.21,  
+    height = 0.37  
+  )
+
+print(plot_pca_cluster_with_bar)
+
+ggsave(
+  "..\\..\\Results\\Figures\\10.kmeans-PCA-with-bar-inset.jpg",
+  plot = plot_pca_cluster_with_bar,
+  width = 6.3,
+  height = 4.8,
+  dpi = 300
+)
+```

@@ -1,0 +1,325 @@
+---
+title: "Figure 4a, 4b and S3"
+output: html_notebook
+note: This file is used to identify distribution of FDI-financed mining development stages by MSP versus non MSP investors.
+---
+
+
+```{r}
+library(dplyr)
+library(ggplot2)
+library(scales)
+library(patchwork)
+library(tidyverse)
+library(nnet)
+library(ggpattern)
+```
+
+
+```{r}
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+df <- read.csv("..\\..\\Data\\use\\1.Description\\4.Mine_stage_preference\\compareFDI=1.csv")
+str(df)
+summary(df)
+dim(df)
+print(head(df)) 
+
+table_stage <- table(df$msp, df$Activity.Status.1) 
+table_stage 
+
+# 2. Check for any low-frequency cells
+chisq.test(table_stage)$expected 
+
+# Monte Carlo Simulation for Addressing Data Imbalance
+chisq.test(table_stage, simulate.p.value = TRUE, B = 10000) 
+
+# View the "standardized residuals" for each cell (indicating which group is overrepresented or underrepresented at which stage)
+res <- chisq.test(table_stage, simulate.p.value = TRUE, B = 10000) 
+round(res$stdres, 2)
+
+```
+
+#Stage_distribution for MSP country and Non-MSP country
+```{r}
+
+# MSP tag
+df$MSP <- factor(df$msp, levels = c(1, 0), labels = c("MSP", "Non-MSP"))
+
+# Stage tag
+df$Stage <- factor(df$Activity.Status.1,
+                   levels = c(0, 1, 2, 3),
+                   labels = c("Inactive", "Exploration", "Development", "Production"))
+
+# Calculate the proportion and quantity of each group
+plot_data <- df %>%
+  group_by(MSP, Stage) %>%
+  summarise(Project_n = n()) %>%
+  group_by(MSP) %>%
+  mutate(Proportion = Project_n / sum(Project_n)) %>%
+  ungroup()
+
+# Data processing and chi-square test calculation
+
+res <- chisq.test(table_stage, simulate.p.value = TRUE, B = 10000)
+std_res <- as.data.frame(res$stdres)
+colnames(std_res) <- c("msp_val", "Stage_val", "Residual")
+
+
+std_res <- std_res %>%
+  mutate(
+    MSP = factor(msp_val, levels = c(1, 0), labels = c("MSP", "Non-MSP")),
+    Stage = factor(Stage_val, levels = c(0, 1, 2, 3), 
+                   labels = c("Inactive", "Exploration", "Development", "Production")),
+    
+    # Significance tag
+    Sig_Label = case_when(
+      Residual > 1.96  ~ "+",
+      Residual < -1.96 ~ "-",
+      TRUE             ~ ""
+    )
+  )
+```
+
+# Figure 4a
+```{r}
+# --- 2. prepare data ---
+plot_data <- df %>%
+  group_by(MSP, Stage) %>%
+  summarise(Project_n = n(), .groups = "drop") %>%
+  group_by(MSP) %>%
+  mutate(Proportion = Project_n / sum(Project_n)) %>%
+  ungroup() %>%
+  left_join(std_res %>% dplyr::select(MSP, Stage, Sig_Label))
+
+
+colors_vibrant <- c("Inactive" = "#FDD0A2", "Exploration" = "#74C476", 
+                    "Development" = "#9ECAE1", "Production" = "#3182BD")
+
+p <- ggplot(plot_data, aes(x = Stage, y = Proportion, fill = Stage, pattern = MSP)) +
+  geom_bar_pattern(
+    stat = "identity",
+    position = position_dodge(width = 0.8),
+    color = "black",
+    linewidth = 0.3,
+    width = 0.7,
+    pattern_fill = "black",
+    pattern_colour = "black",
+    pattern_angle = 45,
+    pattern_density = 0.3, 
+    pattern_spacing = 0.05 
+  ) +
+  # number and share
+  geom_text(aes(label = paste0(Project_n, "\n(", percent(Proportion, accuracy = 1), ")")),
+            position = position_dodge(width = 0.8), vjust = -0.5, size = 4.5,
+            lineheight = 0.8, color = "black", show.legend = FALSE) +
+  # significance
+  geom_text(aes(label = Sig_Label),
+            position = position_dodge(width = 0.8), vjust = -3.2,
+            size = 5,  color = "red", show.legend = FALSE) +
+  scale_pattern_manual(values = c("MSP" = "none", "Non-MSP" = "stripe")) +
+  scale_fill_manual(values = colors_vibrant) +
+  scale_y_continuous(labels = percent_format(), expand = expansion(mult = c(0, 0.3))) +
+  labs(x = "Mining Development Stage", y = "Proportion of Projects",
+       caption = paste0("Chi-squared test p-value: ", format.pval(res$p.value, digits = 3),
+                        "\n'+/-' indicates significant positive/negative Pearson residuals (α < 0.05)")) +
+  theme_classic(base_size = 14) +
+  theme(axis.line = element_blank(),
+    panel.border = element_rect(   
+      colour = "black",
+      fill = NA,
+      linewidth = 1),
+    legend.position = "right",
+    plot.caption = element_text(hjust = 0, size = 14, face = "italic"),
+  )+ guides(
+    fill = guide_legend(
+      override.aes = list(pattern = "none")  
+    ),
+    pattern = guide_legend(
+      override.aes = list(fill = "grey70")   
+    )
+  )
+
+
+print(p)
+
+```
+# Results of the Polynomial Logit Model (multinom) The model is used to compare the relative probabilities of the "Exploration / Development / Production" stage versus the "Inactive" stage.
+
+```{r}
+model <- multinom(Activity.Status.1 ~ msp , data = df)
+summary(model)
+z <- summary(model)$coefficients / summary(model)$standard.errors
+p1 <- (1 - pnorm(abs(z), 0, 1)) * 2
+round(p1, 4)
+
+pred <- data.frame(msp = c(0, 1))
+pred_probs <- predict(model, newdata = pred, type = "probs")
+pred_probs
+```
+
+#Figure 4b
+```{r}
+  df %>%
+  count(year) %>%
+  ggplot(aes(x = year, y = n)) +
+  geom_line() +
+  geom_vline(xintercept = 2020, linetype = "dashed", color = "red") +
+  labs(x = "year", y = "Number of Investments", 
+       title = "Global Mining FDI over Time",
+       subtitle = "Red dashed line = COVID-19 start (2020)") +scale_y_continuous(limits = c(0, 800))
+  theme_minimal()
+  
+
+plot_df <- df %>%
+    filter(!is.na(year)) %>% 
+    group_by(year, msp) %>%
+    summarise(n = n(), .groups = "drop") %>%
+    mutate(Membership = factor(msp, levels = c(1, 0), labels = c("MSP", "Non-MSP")))
+  
+  # Check if plot_df is empty to prevent subsequent errors.
+if (nrow(plot_df) == 0) stop("plot_df 为空，请检查原始数据中的 year 和 msp 列！")
+
+# plot
+p_trend <- ggplot(plot_df, aes(x = year, y = n, color = Membership, group = Membership)) +
+  # Add shadow
+  annotate("rect", xmin = 2020, xmax = max(plot_df$year), ymin = 0, ymax = Inf, 
+           fill = "grey95", alpha = 0.5) +
+  
+  geom_segment(aes(x = year, xend = year, y = 0, yend = n), 
+               position = position_dodge(width = 0.8), 
+               linewidth = 0.5, alpha = 0.7) +
+  geom_point(position = position_dodge(width = 0.8), 
+             size = 1.2, stroke = 0.2) +
+  geom_vline(xintercept = 2020, linetype = "dashed", color = "grey40", linewidth = 0.4) +
+  # COVID-19 
+  annotate("text", x = 2020.5, y = 380, label = "Post COVID-19", 
+           hjust = 0, size = 3.2, fontface = "italic", color = "grey40") +
+
+  scale_color_manual(values = c("MSP" = "#0089FA", "Non-MSP" = "#FF0053")) + # 建议使用对比分明的冷暖色
+  scale_y_continuous(expand = expansion(mult = c(0, 0.05)), limits = c(0, 400)) +
+  scale_x_continuous(breaks = seq(min(plot_df$year), max(plot_df$year), by = 5)) +
+  labs(x = "Year", y = "Number of Investments", color = NULL) +
+
+  theme_classic(base_size = 12) +
+  theme(axis.line = element_blank(),
+    panel.border = element_rect( 
+      colour = "black",
+      fill = NA,
+      linewidth = 1),
+    legend.position = c(0.12, 0.85),
+    legend.background = element_blank(),
+    legend.key = element_blank(),
+    axis.text = element_text(color = "black", size = 10),
+    axis.title = element_text(size = 11),
+    panel.grid.major.y = element_line(color = "grey92", linewidth = 0.3) # 仅保留横向辅助线
+  )
+
+print(p_trend)
+
+```
+
+# Analyze the temporal changes of the ore at different stages from a facet perspective
+#Figure S3
+```{r}
+# 1. data
+plot_data_facet <- df %>%
+  filter(!is.na(year), !is.na(Activity.Status.1)) %>%
+  group_by(year, Activity.Status.1, msp) %>%
+  summarise(n = n(), .groups = "drop")%>%
+  mutate(
+    Activity.Status.1 = factor(Activity.Status.1,
+                               levels = c(0, 1, 2, 3),
+                               labels = c("Inactive", "Exploration", "Development", "Production")),
+    msp = factor(msp, levels = c(1, 0), labels = c("MSP", "Non-MSP"))
+  )
+
+# 2. plot
+p_facet <- ggplot(plot_data_facet, aes(x = year, y = n, color = msp, fill = msp, group = msp)) +
+  annotate("rect", xmin = 2020, xmax = max(plot_data_facet$year), ymin = 0, ymax = Inf, 
+           fill = "grey96", alpha = 0.5) +
+  geom_area(aes(fill = msp), position = position_dodge(width = 0.8), alpha = 0.05, color = NA) +
+  geom_segment(aes(x = year, xend = year, y = 0, yend = n), 
+               position = position_dodge(width = 0.8), 
+               linewidth = 0.6, alpha = 0.6) +
+  geom_point(position = position_dodge(width = 0.8), 
+             size = 1.2, shape = 21, stroke = 0.2, color = "white") +
+  geom_vline(xintercept = 2020, linetype = "dashed", color = "grey50", linewidth = 0.3) +
+  facet_wrap(~Activity.Status.1, scales = "free", ncol = 2) +
+  scale_color_manual(values = c("MSP" = "#0089FA", "Non-MSP" = "#FF0053")) +
+  scale_fill_manual(values = c("MSP" = "#0089FA", "Non-MSP" = "#FF0053")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)), n.breaks = 4) +
+  scale_x_continuous(breaks = seq(1970, 2025, by = 10)) +
+  labs(x = NULL, y = "Number of Investments", color = "Membership", fill = "Membership") +
+  theme_bw(base_size = 10) +
+  theme(
+    strip.background = element_blank(),
+    strip.text = element_text( size = 17, hjust = 0),
+    legend.position = "bottom",
+    legend.key = element_blank(),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    panel.grid.major.y = element_line(color = "grey95", linewidth = 0.2),
+    panel.border = element_rect(colour = "black", fill = NA, linewidth = 0.5),
+    axis.text = element_text(color = "black")
+  )
+
+print(p_facet)
+```
+
+
+# Combination Figure 4a and 4b
+```{r}
+nature_theme <- theme_classic(base_size = 20) + 
+  theme(
+    text = element_text(color = "black"),
+    axis.title = element_text(size = 20),
+    axis.text = element_text(size = 20, color = "black"),
+    legend.text = element_text(size = 20),
+    legend.title = element_text(size = 20),
+    panel.grid.major.y = element_line(color = "grey95", linewidth = 0.3),
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank()
+  )
+
+fig_a <- p + nature_theme + 
+  theme(plot.caption = element_text(size =20, hjust = 0)) 
+
+
+fig_b <- p_trend + nature_theme + 
+  theme(legend.position = "none") 
+
+
+
+
+combined_plot <- (fig_a | fig_b) 
+
+combined_plot <- combined_plot +
+  plot_layout(heights = c(1, 1.8), guides = "collect") +
+  plot_annotation(tag_levels = 'a') &
+  theme(axis.line = element_blank(),
+    panel.border = element_rect( 
+      colour = "black",
+      fill = NA,
+      linewidth = 1),
+    plot.margin = margin(t = 5, r = 10, b = 10, l = 10),
+    plot.tag = element_text(size = 26),
+    legend.position = "bottom",
+    legend.spacing.x = unit(0.03, 'cm')
+  ) &
+  guides(
+    fill = guide_legend(
+      override.aes = list(pattern = "none")
+    ),
+    pattern = guide_legend(
+      override.aes = list(fill = "grey70")
+    )
+  )
+
+print(combined_plot)
+ggsave("..\\..\\Results\\Figures\\Figure8_Stage_Analysis.jpg", 
+       plot = combined_plot, 
+       width = 21, 
+       height = 10)
+```
+
+

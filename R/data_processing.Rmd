@@ -1,0 +1,2003 @@
+---
+title: "Add null data and delete non-significance variables"
+output: html_notebook
+notes:This file is used to handle null values and 
+remove insignificant or collinear variables for model comparison, model1 and model2
+---
+
+# Data collection for model comparison for model1
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+
+
+# ==========================
+# 1️⃣ read data
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+df <- suppressWarnings(
+  read_excel("..//..//Data//use//all-owner-records-combined.xlsx")
+)
+
+# ==========================
+# 2️⃣ remove missing value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+df_clean <- df %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ filter FDI samples
+# ==========================
+df_fdi <- df_clean %>%
+  filter(!is.na(`Owner Country/Region`))
+
+cat("Number of all FDI samples:", nrow(df_fdi), "\n")
+
+# ==========================
+# 4️⃣ extract 16 variables
+# ==========================
+data <- df_fdi %>%
+  dplyr::select(
+        `Owner Country/Region`,
+        `Owner Name`,
+            Mine,
+    country_is_FDI,
+    `Mine Type`,
+    `Commodity Count`,
+    `Mine Type`,
+    GDP_home,
+    EconomicFreedom_home,
+    Governance_home,
+    GeopoliticalRisk_home,
+    `Natural Resource Rent_home`,
+    PolicyIntensity_home,
+    Demand_home,
+    `Reserve Share_home`,
+    `Return on Equity`,
+    `Asset-Liability Ratio`,
+    `Market Capitilization`,
+    `Total assets`,
+    `Total Operating Revenue`,
+    `Total Liability`
+  )
+
+# ==========================
+# 5️⃣ output Excel
+# ==========================
+write.xlsx(
+  data,
+  "..//..//Data//use//2.Model//1.Model_comparision//model1-processed.xlsx",
+  overwrite = TRUE
+)
+
+```
+
+# Multiple imputation by chained equations
+# Replace null values for model comparision preparation for model1
+
+```{r}
+# Multiple imputation by chained equations
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+library(rstudioapi)
+
+# ==========================
+# 1️⃣ Read processed.xlsx
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- suppressWarnings(
+  read_excel("..//..//Data//use//2.Model//1.Model_comparision//model1-processed.xlsx")
+)
+
+# ==========================
+# 2️⃣ Get rid of NA value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+data <- data %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Defination
+# ==========================
+country_var <- "Owner Country/Region"
+firm_var <- "Owner Name"
+
+country_level_vars <- c(
+  "GDP_home",
+  "EconomicFreedom_home",
+  "Governance_home",
+  "GeopoliticalRisk_home",
+  "Natural Resource Rent_home",
+  "PolicyIntensity_home",
+  "Demand_home",
+  "Reserve Share_home"
+)
+
+firm_level_vars <- c(
+  "Return on Equity",
+  "Asset-Liability Ratio",
+  "Market Capitilization",
+  "Total assets",
+  "Total Operating Revenue",
+  "Total Liability"
+)
+
+other_vars <- c(
+  "country_is_FDI",
+  "Mine",
+  "Commodity Count",
+  "Mine Type"
+)
+
+# ==========================
+# 4️⃣ Clean data
+# ==========================
+num_vars <- c(country_level_vars, firm_level_vars, "Commodity Count","Mine Type")
+
+for (v in num_vars) {
+  if (v %in% names(data)) {
+    if (is.character(data[[v]])) {
+      data[[v]] <- data[[v]] %>%
+        str_replace_all(",", "") %>%
+        str_trim()
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    } else {
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    }
+  }
+}
+
+data[[country_var]] <- as.character(data[[country_var]])
+data[[firm_var]] <- as.character(data[[firm_var]])
+
+if ("country_is_FDI" %in% names(data)) data[["country_is_FDI"]] <- as.character(data[["country_is_FDI"]])
+if ("Mine" %in% names(data)) data[["Mine"]] <- as.character(data[["Mine"]])
+if ("Mine Type" %in% names(data)) data[["Mine Type"]] <- as.character(data[["Mine Type"]])
+
+data$.row_id <- seq_len(nrow(data))
+
+# ==============================================
+# 🔴 National-level variables - Only fill in blanks, do not overwrite existing data
+# ==============================================
+
+for (v in country_level_vars) {
+  g_mean <- mean(data[[v]], na.rm = TRUE) 
+  data[[v]] <- ifelse(is.na(data[[v]]), g_mean, data[[v]]) 
+  }
+
+
+# ==============================================
+# 🔴 Enterprise-level data - only extract non-empty values, do not average coverage
+# ==============================================
+firm_data <- data %>%
+  group_by(.data[[firm_var]]) %>%
+  summarise(
+    `Owner Country/Region`       = first(na.omit(`Owner Country/Region`)),
+    country_is_FDI               = first(na.omit(country_is_FDI)),
+    Mine                         = first(na.omit(Mine)),
+    `Commodity Count`            = mean(`Commodity Count`, na.rm = TRUE),
+    `Mine Type`                  = first(na.omit(`Mine Type`)),
+    across(all_of(country_level_vars), ~ first(na.omit(.x))),
+    across(all_of(firm_level_vars), ~ first(na.omit(.x))),
+    .groups = "drop"
+  )
+
+# ==============================================
+# 5️⃣ MICE Interpolation (only for filling in null values)
+# ==============================================
+mice_data <- firm_data
+for (v in names(mice_data)) {
+  if (is.character(mice_data[[v]])) mice_data[[v]] <- as.factor(mice_data[[v]])
+}
+
+bad_predictors <- c(
+  names(mice_data)[sapply(mice_data, function(x) all(is.na(x)))],
+  names(mice_data)[sapply(mice_data, function(x) length(unique(na.omit(x))) <= 1)]
+)
+
+ini <- mice(mice_data, maxit = 0, printFlag = F)
+meth <- ini$method
+pred <- ini$predictorMatrix
+meth[] <- ""
+pred[,] <- 0
+
+for (v in firm_level_vars) {
+  if (v %in% names(mice_data) && !all(is.na(mice_data[[v]]))) {
+    meth[v] <- "cart"
+  }
+}
+
+predictors <- setdiff(
+  c(country_var, other_vars, country_level_vars),
+  c(bad_predictors, firm_var)
+)
+
+for (v in firm_level_vars) {
+  if (meth[v] == "cart") pred[v, predictors] <- 1
+  pred[v, v] <- 0
+}
+
+imp <- mice(mice_data, m = 1, maxit = 10, method = meth, predictorMatrix = pred, seed = 123, printFlag = T)
+firm_imputed <- complete(imp, 1)
+
+
+for (v in firm_level_vars) {
+  if (v %in% names(firm_imputed)) {
+    mu <- mean(firm_imputed[[v]], na.rm = T)
+    firm_imputed[[v]] <- ifelse(is.na(firm_imputed[[v]]), mu, firm_imputed[[v]])
+  }
+}
+
+
+firm_fill <- firm_imputed %>% select(all_of(c(firm_var, firm_level_vars)))
+
+data_final <- data %>%
+  select(-all_of(firm_level_vars)) %>%
+  left_join(firm_fill, by = firm_var)
+
+for (v in firm_level_vars) {
+  data_final[[v]] <- ifelse(is.na(data[[v]]), data_final[[v]], data[[v]])
+}
+
+
+data_final <- data_final %>%
+  arrange(.row_id) %>%
+  select(-.row_id)
+
+
+cat("raw rows：", nrow(data), "\n")
+cat("final rows：", nrow(data_final), "\n")
+cat("\n The number of null values after interpolation：\n")
+print(sapply(data_final, function(x) sum(is.na(x))))
+
+data_final <- data_final %>% select(-c(1:3)) #delete First three columns
+
+write.xlsx(data_final, "..//..//Data//use//2.Model//1.Model_comparision//model1-processed_imputed.xlsx", overwrite = T)
+
+
+
+```
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# Data collection for model comparison for model2
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+
+
+# ==========================
+# 1️⃣ read data
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+df <- suppressWarnings(
+  read_excel("..//..//Data//use//all-owner-records-combined.xlsx")
+)
+
+# ==========================
+# 2️⃣ remove missing value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+df_clean <- df %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ filter FDI samples
+# ==========================
+df_fdi <- df_clean %>%
+  filter(!is.na(`Owner Country/Region`))%>%
+  filter(country_is_FDI==1)
+
+cat("Number of FDI samples:", nrow(df_fdi), "\n")
+
+# ==========================
+# 4️⃣ extract 16 variables
+# ==========================
+data <- df_fdi %>%
+  dplyr::select(
+    `Owner Country/Region`,
+    `Owner Name`,
+    Mine,
+    `Development Stage`,
+    `Mine Type`,
+    `Commodity Count`,
+    `GDP_home`,
+    `GDP_host`,
+    `EconomicFreedom_home`,
+    `EconomicFreedom_host`,
+    `Governance_home`,
+    `Governance_host`,
+    `GeopoliticalRisk_home`,
+    `GeopoliticalRisk_host`,
+    `Ideal Point Distance`,
+    `Natural Resource Rent_home`,
+    `Natural Resource Rent_host`,
+    `PolicyIntensity_home`,
+    `PolicyIntensity_host`,
+    `Demand_home`,
+    `Demand_host`,
+    `Reserve Share_home`,
+    `Reserve Share_host`,
+    `Return on Equity`,
+    `Asset-Liability Ratio`,
+    `Market Capitilization`,
+    `Total assets`,
+    `Total Operating Revenue`,
+    `Total Liability`
+  )
+
+# ==========================
+# 5️⃣ output Excel
+# ==========================
+write.xlsx(
+  data,
+  "..//..//Data//use//2.Model//1.Model_comparision//model2-processed.xlsx",
+  overwrite = TRUE
+)
+
+```
+
+# Multiple imputation by chained equations
+# Replace null values for model comparision preparation for model2
+
+```{r}
+# Multiple imputation by chained equations
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+library(rstudioapi)
+
+# ==========================
+# 1️⃣ Read processed.xlsx
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- suppressWarnings(
+  read_excel("..//..//Data//use//2.Model//1.Model_comparision//model2-processed.xlsx")
+)
+
+# ==========================
+# 2️⃣ Get rid of NA value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+data <- data %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Defination
+# ==========================
+country_var <- "Owner Country/Region"
+firm_var <- "Owner Name"
+
+country_level_vars <- c(
+  "GDP_home",
+  "EconomicFreedom_home",
+  "Governance_home",
+  "GeopoliticalRisk_home",
+  "Ideal Point Distance",
+  "Natural Resource Rent_home",
+  "PolicyIntensity_home",
+  "Demand_home",
+  "Reserve Share_home",
+    "GDP_host",
+  "EconomicFreedom_host",
+  "Governance_host",
+  "GeopoliticalRisk_host",
+  "Natural Resource Rent_host",
+  "PolicyIntensity_host",
+  "Demand_host",
+  "Reserve Share_host"
+)
+
+firm_level_vars <- c(
+  "Return on Equity",
+  "Asset-Liability Ratio",
+  "Market Capitilization",
+  "Total assets",
+  "Total Operating Revenue",
+  "Total Liability"
+)
+
+other_vars <- c(
+  "Development Stage",
+  "Mine",
+  "Commodity Count",
+  "Mine Type"
+)
+
+# ==========================
+# 4️⃣ Clean data
+# ==========================
+num_vars <- c(country_level_vars, firm_level_vars, "Commodity Count","Mine Type")
+
+for (v in num_vars) {
+  if (v %in% names(data)) {
+    if (is.character(data[[v]])) {
+      data[[v]] <- data[[v]] %>%
+        str_replace_all(",", "") %>%
+        str_trim()
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    } else {
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    }
+  }
+}
+
+data[[country_var]] <- as.character(data[[country_var]])
+data[[firm_var]] <- as.character(data[[firm_var]])
+
+if ("Development Stage" %in% names(data)) data[["Development Stage"]] <- as.character(data[["Development Stage"]])
+if ("Mine" %in% names(data)) data[["Mine"]] <- as.character(data[["Mine"]])
+if ("Mine Type" %in% names(data)) data[["Mine Type"]] <- as.character(data[["Mine Type"]])
+
+data$.row_id <- seq_len(nrow(data))
+
+# ==============================================
+# 🔴 National-level variables - Only fill in blanks, do not overwrite existing data
+# ==============================================
+
+
+for (v in country_level_vars) {
+  g_mean <- mean(data[[v]], na.rm = TRUE) 
+  data[[v]] <- ifelse(is.na(data[[v]]), g_mean, data[[v]]) 
+  }
+
+
+# ==============================================
+# 🔴 Enterprise-level data - only extract non-empty values, do not average coverage
+# ==============================================
+firm_data <- data %>%
+  group_by(.data[[firm_var]]) %>%
+  summarise(
+    `Owner Country/Region`       = first(na.omit(`Owner Country/Region`)),
+    `Development Stage`              = first(na.omit(`Development Stage`)),
+    Mine                         = first(na.omit(Mine)),
+    `Commodity Count`            = mean(`Commodity Count`, na.rm = TRUE),
+    `Mine Type`                  = first(na.omit(`Mine Type`)),
+    across(all_of(country_level_vars), ~ first(na.omit(.x))),
+    across(all_of(firm_level_vars), ~ first(na.omit(.x))),
+    .groups = "drop"
+  )
+
+# ==============================================
+# 5️⃣ MICE Interpolation (only for filling in null values)
+# ==============================================
+mice_data <- firm_data
+for (v in names(mice_data)) {
+  if (is.character(mice_data[[v]])) mice_data[[v]] <- as.factor(mice_data[[v]])
+}
+
+bad_predictors <- c(
+  names(mice_data)[sapply(mice_data, function(x) all(is.na(x)))],
+  names(mice_data)[sapply(mice_data, function(x) length(unique(na.omit(x))) <= 1)]
+)
+
+ini <- mice(mice_data, maxit = 0, printFlag = F)
+meth <- ini$method
+pred <- ini$predictorMatrix
+meth[] <- ""
+pred[,] <- 0
+
+for (v in firm_level_vars) {
+  if (v %in% names(mice_data) && !all(is.na(mice_data[[v]]))) {
+    meth[v] <- "cart"
+  }
+}
+
+predictors <- setdiff(
+  c(country_var, other_vars, country_level_vars),
+  c(bad_predictors, firm_var)
+)
+
+for (v in firm_level_vars) {
+  if (meth[v] == "cart") pred[v, predictors] <- 1
+  pred[v, v] <- 0
+}
+
+imp <- mice(mice_data, m = 1, maxit = 10, method = meth, predictorMatrix = pred, seed = 123, printFlag = T)
+firm_imputed <- complete(imp, 1)
+
+
+for (v in firm_level_vars) {
+  if (v %in% names(firm_imputed)) {
+    mu <- mean(firm_imputed[[v]], na.rm = T)
+    firm_imputed[[v]] <- ifelse(is.na(firm_imputed[[v]]), mu, firm_imputed[[v]])
+  }
+}
+
+
+firm_fill <- firm_imputed %>% select(all_of(c(firm_var, firm_level_vars)))
+
+data_final <- data %>%
+  select(-all_of(firm_level_vars)) %>%
+  left_join(firm_fill, by = firm_var)
+
+for (v in firm_level_vars) {
+  data_final[[v]] <- ifelse(is.na(data[[v]]), data_final[[v]], data[[v]])
+}
+
+
+data_final <- data_final %>%
+  arrange(.row_id) %>%
+  select(-.row_id)
+
+
+cat("raw rows：", nrow(data), "\n")
+cat("final rows：", nrow(data_final), "\n")
+cat("\n The number of null values after interpolation：\n")
+print(sapply(data_final, function(x) sum(is.na(x))))
+
+data_final <- data_final %>% select(-c(1:3)) #delete First three columns
+
+write.xlsx(data_final, "..//..//Data//use//2.Model//1.Model_comparision//model2-processed_imputed.xlsx", overwrite = T)
+
+
+```
+
+
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Data collection for model1-msp
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+
+
+# ==========================
+# 1️⃣ read data
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+df <- suppressWarnings(
+  read_excel("..//..//Data//use//all-owner-records-combined.xlsx")
+)
+
+# ==========================
+# 2️⃣ remove missing value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+df_clean <- df %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Delete no Owner sample and select home_country_is_MSP samples
+# ==========================
+df_fdi <- df_clean %>%
+  filter(!is.na(`Owner Name`)) %>%
+  filter(`home_country_is_MSP`==1)
+
+cat("Number of FDI samples:", nrow(df_fdi), "\n")
+
+# ==========================
+# 4️⃣ extract 17 variables
+# ==========================
+data <- df_fdi %>%
+  dplyr::select(
+    `Owner Country/Region`,
+    `Owner Name`,
+    Mine,
+    country_is_FDI,
+    `Mine Type`,
+    `Commodity Count`,
+    GDP_home,
+    EconomicFreedom_home,
+    Governance_home,
+    GeopoliticalRisk_home,
+    `Natural Resource Rent_home`,
+    PolicyIntensity_home,
+    Demand_home,
+    `Reserve Share_home`,
+    `Return on Equity`,
+    `Asset-Liability Ratio`,
+    `Market Capitilization`,
+    `Total assets`,
+    `Total Operating Revenue`,
+    `Total Liability`
+  )
+
+dim(data)
+
+write.xlsx(
+  data,
+  "..\\..\\Data\\temp\\4.Model\\model1\\msp\\msp-null-value.xlsx",
+  overwrite = TRUE
+)
+```
+
+# Use mice method to add null value for model1-msp
+
+```{r}
+# Multiple imputation by chained equations
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+library(rstudioapi)
+
+# ==========================
+# 1️⃣ Read processed.xlsx
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- suppressWarnings(
+  read_excel("..//..//Data//temp//4.Model//model1//msp//msp-null-value.xlsx")
+)
+
+# ==========================
+# 2️⃣ Get rid of NA value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+data <- data %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Defination
+# ==========================
+country_var <- "Owner Country/Region"
+firm_var <- "Owner Name"
+
+country_level_vars <- c(
+  "GDP_home",
+  "EconomicFreedom_home",
+  "Governance_home",
+  "GeopoliticalRisk_home",
+  "Natural Resource Rent_home",
+  "PolicyIntensity_home",
+  "Demand_home",
+  "Reserve Share_home"
+)
+
+firm_level_vars <- c(
+  "Return on Equity",
+  "Asset-Liability Ratio",
+  "Market Capitilization",
+  "Total assets",
+  "Total Operating Revenue",
+  "Total Liability"
+)
+
+other_vars <- c(
+  "country_is_FDI",
+  "Mine",
+  "Commodity Count",
+  "Mine Type"
+)
+
+# ==========================
+# 4️⃣ Clean data
+# ==========================
+num_vars <- c(country_level_vars, firm_level_vars, "Commodity Count","Mine Type")
+
+for (v in num_vars) {
+  if (v %in% names(data)) {
+    if (is.character(data[[v]])) {
+      data[[v]] <- data[[v]] %>%
+        str_replace_all(",", "") %>%
+        str_trim()
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    } else {
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    }
+  }
+}
+
+data[[country_var]] <- as.character(data[[country_var]])
+data[[firm_var]] <- as.character(data[[firm_var]])
+
+if ("country_is_FDI" %in% names(data)) data[["country_is_FDI"]] <- as.character(data[["country_is_FDI"]])
+if ("Mine" %in% names(data)) data[["Mine"]] <- as.character(data[["Mine"]])
+if ("Mine Type" %in% names(data)) data[["Mine Type"]] <- as.character(data[["Mine Type"]])
+
+data$.row_id <- seq_len(nrow(data))
+
+# ==============================================
+# 🔴 National-level variables - Only fill in blanks, do not overwrite existing data
+# ==============================================
+
+for (v in country_level_vars) {
+  g_mean <- mean(data[[v]], na.rm = TRUE) 
+  data[[v]] <- ifelse(is.na(data[[v]]), g_mean, data[[v]]) 
+  }
+
+
+# ==============================================
+# 🔴 Enterprise-level data - only extract non-empty values, do not average coverage
+# ==============================================
+firm_data <- data %>%
+  group_by(.data[[firm_var]]) %>%
+  summarise(
+    `Owner Country/Region`       = first(na.omit(`Owner Country/Region`)),
+    country_is_FDI               = first(na.omit(country_is_FDI)),
+    Mine                         = first(na.omit(Mine)),
+    `Commodity Count`            = mean(`Commodity Count`, na.rm = TRUE),
+    `Mine Type`                  = first(na.omit(`Mine Type`)),
+    across(all_of(country_level_vars), ~ first(na.omit(.x))),
+    across(all_of(firm_level_vars), ~ first(na.omit(.x))),
+    .groups = "drop"
+  )
+
+# ==============================================
+# 5️⃣ MICE Interpolation (only for filling in null values)
+# ==============================================
+mice_data <- firm_data
+for (v in names(mice_data)) {
+  if (is.character(mice_data[[v]])) mice_data[[v]] <- as.factor(mice_data[[v]])
+}
+
+bad_predictors <- c(
+  names(mice_data)[sapply(mice_data, function(x) all(is.na(x)))],
+  names(mice_data)[sapply(mice_data, function(x) length(unique(na.omit(x))) <= 1)]
+)
+
+ini <- mice(mice_data, maxit = 0, printFlag = F)
+meth <- ini$method
+pred <- ini$predictorMatrix
+meth[] <- ""
+pred[,] <- 0
+
+for (v in firm_level_vars) {
+  if (v %in% names(mice_data) && !all(is.na(mice_data[[v]]))) {
+    meth[v] <- "cart"
+  }
+}
+
+predictors <- setdiff(
+  c(country_var, other_vars, country_level_vars),
+  c(bad_predictors, firm_var)
+)
+
+for (v in firm_level_vars) {
+  if (meth[v] == "cart") pred[v, predictors] <- 1
+  pred[v, v] <- 0
+}
+
+imp <- mice(mice_data, m = 1, maxit = 10, method = meth, predictorMatrix = pred, seed = 123, printFlag = T)
+firm_imputed <- complete(imp, 1)
+
+
+for (v in firm_level_vars) {
+  if (v %in% names(firm_imputed)) {
+    mu <- mean(firm_imputed[[v]], na.rm = T)
+    firm_imputed[[v]] <- ifelse(is.na(firm_imputed[[v]]), mu, firm_imputed[[v]])
+  }
+}
+
+
+firm_fill <- firm_imputed %>% select(all_of(c(firm_var, firm_level_vars)))
+
+data_final <- data %>%
+  select(-all_of(firm_level_vars)) %>%
+  left_join(firm_fill, by = firm_var)
+
+for (v in firm_level_vars) {
+  data_final[[v]] <- ifelse(is.na(data[[v]]), data_final[[v]], data[[v]])
+}
+
+
+data_final <- data_final %>%
+  arrange(.row_id) %>%
+  select(-.row_id)
+
+
+cat("raw rows：", nrow(data), "\n")
+cat("final rows：", nrow(data_final), "\n")
+cat("\n The number of null values after interpolation：\n")
+print(sapply(data_final, function(x) sum(is.na(x))))
+
+
+write.xlsx(data_final, "..\\..\\Data\\temp\\4.Model\\model1\\msp\\msp_add_null_value.xlsx", overwrite = T)
+```
+
+# Remove collinearity and insignificant variables for model1-msp
+
+```{r}
+library(readxl)
+library(writexl)
+library(caret)   
+library(dplyr)
+
+# =====================
+# 1. Read the file and delete the first three columns
+# =====================
+file_path <- "..\\..\\Data\\temp\\4.Model\\model1\\msp\\msp_add_null_value.xlsx"
+data_raw <- read_excel(file_path)
+
+# delete first three columns
+data <- data_raw[, -c(1,2,3)]
+cat("after deleting the first three columns", dim(data), "\n")
+
+# ====================
+# =====================
+# 3. define Y and X
+# =====================
+y <- data[[1]]    
+x_vars <- data[-1] 
+
+
+y <- as.numeric(data[[1]])
+x_vars <- data[-1] %>% mutate(across(everything(), as.numeric))
+
+
+cat("Number of variables：", ncol(x_vars), "\n")
+
+# =====================
+# 4. Step 1: Remove highly correlated variables cor > 0.8
+# =====================
+
+cat("Step 1: Remove highly correlated variables（cor > 0.8）\n")
+
+
+cor_mat <- cor(x_vars, use = "pairwise.complete.obs")
+high_cor_idx <- findCorrelation(cor_mat, cutoff = 0.8, verbose = TRUE)
+
+removed_cor_vars <- c()
+if(length(high_cor_idx) > 0){
+  removed_cor_vars <- colnames(x_vars)[high_cor_idx]
+  x_vars <- x_vars[, -high_cor_idx]
+}
+
+cat("Deleted highly correlated variables：\n")
+print(removed_cor_vars)
+cat("The remaining quantity X：", ncol(x_vars), "\n")
+
+# =====================
+# 5. Step 2: Remove insignificant variablesp >= 0.05
+# =====================
+
+cat("Step 2: Remove insignificant variables（p < 0.05）\n")
+
+
+cor_test_results <- sapply(names(x_vars), function(var) {
+  test <- cor.test(y, x_vars[[var]], method = "pearson")
+  c(cor = test$estimate, p.value = test$p.value)
+})
+cor_test_results
+cor_df <- as.data.frame(t(cor_test_results))
+cor_df$variable <- rownames(cor_df)
+rownames(cor_df) <- NULL
+
+# Select significant variables
+sig_vars <- cor_df %>% filter(p.value < 0.05)
+nonsig_vars <- cor_df %>% filter(p.value >= 0.05)
+
+
+print(nonsig_vars$variable)
+
+print(sig_vars$variable)
+
+# final data
+filtered_data <- cbind(y, x_vars[, sig_vars$variable, drop=FALSE])
+colnames(filtered_data)[1] <- colnames(data)[1]  # 还原Y列名
+
+# =====================
+# 6. output
+# =====================
+out_path <- "..\\..\\Data\\use\\2.Model\\2.Model1_FDI_motivation\\msp_filtered_data.xlsx"
+write_xlsx(filtered_data, out_path)
+
+```
+
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+# Data collection for model1-nonmsp
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+
+
+df <- suppressWarnings(
+  read_excel("..//..//Data//use//all-owner-records-combined.xlsx")
+)
+
+
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+df_clean <- df %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+#  Delete no Owner sample and select home_country_is_MSP samples
+# ==========================
+df_fdi <- df_clean %>%
+  filter(!is.na(`Owner Name`)) %>%
+  filter(`home_country_is_MSP`==0)
+
+cat("Number of non-MSP samples:", nrow(df_fdi), "\n")
+
+
+data <- df_fdi %>%
+  dplyr::select(
+    `Owner Country/Region`,
+    `Owner Name`,
+    Mine,
+    country_is_FDI,
+    `Mine Type`,
+    `Commodity Count`,
+    GDP_home,
+    EconomicFreedom_home,
+    Governance_home,
+    GeopoliticalRisk_home,
+    `Natural Resource Rent_home`,
+    PolicyIntensity_home,
+    Demand_home,
+    `Reserve Share_home`,
+    `Return on Equity`,
+    `Asset-Liability Ratio`,
+    `Market Capitilization`,
+    `Total assets`,
+    `Total Operating Revenue`,
+    `Total Liability`
+  )
+
+dim(data)
+
+write.xlsx(
+  data,
+  "..\\..\\Data\\temp\\4.Model\\model1\\nonmsp\\nonmsp-null-value.xlsx",
+  overwrite = TRUE
+)
+```
+
+
+# MICE for model1 non-msp
+```{r}
+# Multiple imputation by chained equations
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+library(rstudioapi)
+
+# ==========================
+# 1️⃣ Read processed.xlsx
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- suppressWarnings(
+  read_excel("..//..//Data//temp//4.Model//model1//nonmsp//nonmsp-null-value.xlsx")
+)
+
+# ==========================
+# 2️⃣ Get rid of NA value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+data <- data %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Defination
+# ==========================
+country_var <- "Owner Country/Region"
+firm_var <- "Owner Name"
+
+country_level_vars <- c(
+  "GDP_home",
+  "EconomicFreedom_home",
+  "Governance_home",
+  "GeopoliticalRisk_home",
+  "Natural Resource Rent_home",
+  "PolicyIntensity_home",
+  "Demand_home",
+  "Reserve Share_home"
+)
+
+firm_level_vars <- c(
+  "Return on Equity",
+  "Asset-Liability Ratio",
+  "Market Capitilization",
+  "Total assets",
+  "Total Operating Revenue",
+  "Total Liability"
+)
+
+other_vars <- c(
+  "country_is_FDI",
+  "Mine",
+  "Commodity Count",
+  "Mine Type"
+)
+
+# ==========================
+# 4️⃣ Clean data
+# ==========================
+num_vars <- c(country_level_vars, firm_level_vars, "Commodity Count","Mine Type")
+
+for (v in num_vars) {
+  if (v %in% names(data)) {
+    if (is.character(data[[v]])) {
+      data[[v]] <- data[[v]] %>%
+        str_replace_all(",", "") %>%
+        str_trim()
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    } else {
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    }
+  }
+}
+
+data[[country_var]] <- as.character(data[[country_var]])
+data[[firm_var]] <- as.character(data[[firm_var]])
+
+if ("country_is_FDI" %in% names(data)) data[["country_is_FDI"]] <- as.character(data[["country_is_FDI"]])
+if ("Mine" %in% names(data)) data[["Mine"]] <- as.character(data[["Mine"]])
+if ("Mine Type" %in% names(data)) data[["Mine Type"]] <- as.character(data[["Mine Type"]])
+
+data$.row_id <- seq_len(nrow(data))
+
+# ==============================================
+# 🔴 National-level variables - Only fill in blanks, do not overwrite existing data
+# ==============================================
+
+for (v in country_level_vars) {
+  g_mean <- mean(data[[v]], na.rm = TRUE) 
+  data[[v]] <- ifelse(is.na(data[[v]]), g_mean, data[[v]]) 
+  }
+
+
+# ==============================================
+# 🔴 Enterprise-level data - only extract non-empty values, do not average coverage
+# ==============================================
+firm_data <- data %>%
+  group_by(.data[[firm_var]]) %>%
+  summarise(
+    `Owner Country/Region`       = first(na.omit(`Owner Country/Region`)),
+    country_is_FDI               = first(na.omit(country_is_FDI)),
+    Mine                         = first(na.omit(Mine)),
+    `Commodity Count`            = mean(`Commodity Count`, na.rm = TRUE),
+    `Mine Type`                  = first(na.omit(`Mine Type`)),
+    across(all_of(country_level_vars), ~ first(na.omit(.x))),
+    across(all_of(firm_level_vars), ~ first(na.omit(.x))),
+    .groups = "drop"
+  )
+
+# ==============================================
+# 5️⃣ MICE Interpolation (only for filling in null values)
+# ==============================================
+mice_data <- firm_data
+for (v in names(mice_data)) {
+  if (is.character(mice_data[[v]])) mice_data[[v]] <- as.factor(mice_data[[v]])
+}
+
+bad_predictors <- c(
+  names(mice_data)[sapply(mice_data, function(x) all(is.na(x)))],
+  names(mice_data)[sapply(mice_data, function(x) length(unique(na.omit(x))) <= 1)]
+)
+
+ini <- mice(mice_data, maxit = 0, printFlag = F)
+meth <- ini$method
+pred <- ini$predictorMatrix
+meth[] <- ""
+pred[,] <- 0
+
+for (v in firm_level_vars) {
+  if (v %in% names(mice_data) && !all(is.na(mice_data[[v]]))) {
+    meth[v] <- "cart"
+  }
+}
+
+predictors <- setdiff(
+  c(country_var, other_vars, country_level_vars),
+  c(bad_predictors, firm_var)
+)
+
+for (v in firm_level_vars) {
+  if (meth[v] == "cart") pred[v, predictors] <- 1
+  pred[v, v] <- 0
+}
+
+imp <- mice(mice_data, m = 1, maxit = 10, method = meth, predictorMatrix = pred, seed = 123, printFlag = T)
+firm_imputed <- complete(imp, 1)
+
+
+for (v in firm_level_vars) {
+  if (v %in% names(firm_imputed)) {
+    mu <- mean(firm_imputed[[v]], na.rm = T)
+    firm_imputed[[v]] <- ifelse(is.na(firm_imputed[[v]]), mu, firm_imputed[[v]])
+  }
+}
+
+
+firm_fill <- firm_imputed %>% select(all_of(c(firm_var, firm_level_vars)))
+
+data_final <- data %>%
+  select(-all_of(firm_level_vars)) %>%
+  left_join(firm_fill, by = firm_var)
+
+for (v in firm_level_vars) {
+  data_final[[v]] <- ifelse(is.na(data[[v]]), data_final[[v]], data[[v]])
+}
+
+
+data_final <- data_final %>%
+  arrange(.row_id) %>%
+  select(-.row_id)
+
+
+
+cat("\n The number of null values after interpolation：\n")
+print(sapply(data_final, function(x) sum(is.na(x))))
+
+
+write.xlsx(data_final, "..\\..\\Data\\temp\\4.Model\\model1\\nonmsp\\nonmsp_add_null_value.xlsx", overwrite = T)
+```
+
+# Remove collinearity and insignificant variables for model1 non-msp
+```{r}
+
+library(readxl)
+library(writexl)
+library(caret)    # findCorrelation
+library(dplyr)
+
+
+file_path <- "..\\..\\Data\\temp\\4.Model\\model1\\nonmsp\\nonmsp_add_null_value.xlsx"
+data_raw <- read_excel(file_path)
+
+
+data <- data_raw[, -c(1,2,3)]
+dim(data)
+
+
+y <- data[[1]]    
+x_vars <- data[-1] 
+
+
+y <- as.numeric(data[[1]])
+x_vars <- data[-1] %>% mutate(across(everything(), as.numeric))
+
+
+cat("Number of variables：", ncol(x_vars), "\n")
+
+# =====================
+# 4. Step 1: Remove highly correlated variables cor > 0.9
+# =====================
+
+
+cor_mat <- cor(x_vars, use = "pairwise.complete.obs")
+high_cor_idx <- findCorrelation(cor_mat, cutoff = 0.8, verbose = TRUE)
+
+removed_cor_vars <- c()
+if(length(high_cor_idx) > 0){
+  removed_cor_vars <- colnames(x_vars)[high_cor_idx]
+  x_vars <- x_vars[, -high_cor_idx]
+}
+
+cat("Deleted highly correlated variables：\n")
+print(removed_cor_vars)
+cat("The remaining quantity X：", ncol(x_vars), "\n")
+
+# =====================
+# 5. Step 2: Remove insignificant variables p >= 0.05
+# =====================
+
+cor_test_results <- sapply(names(x_vars), function(var) {
+  test <- cor.test(y, x_vars[[var]], method = "pearson")
+  c(cor = test$estimate, p.value = test$p.value)
+})
+cor_test_results
+cor_df <- as.data.frame(t(cor_test_results))
+cor_df$variable <- rownames(cor_df)
+rownames(cor_df) <- NULL
+
+
+sig_vars <- cor_df %>% filter(p.value < 0.05)
+nonsig_vars <- cor_df %>% filter(p.value >= 0.05)
+
+cat("Removed insignificant variables：\n")
+print(nonsig_vars$variable)
+
+cat("Final retain the significant variables：\n")
+print(sig_vars$variable)
+
+
+filtered_data <- cbind(y, x_vars[, sig_vars$variable, drop=FALSE])
+colnames(filtered_data)[1] <- colnames(data)[1] 
+
+# =====================
+# 6. output
+# =====================
+out_path <- "..\\..\\Data\\use\\2.Model\\2.Model1_FDI_motivation\\nonmsp_filtered_data.xlsx"
+write_xlsx(filtered_data, out_path)
+
+
+```
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Data collection for model2-msp
+
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+
+
+df <- suppressWarnings(
+  read_excel("..//..//Data//use//all-owner-records-combined.xlsx")
+)
+
+# ==========================
+# remove missing values
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+df_clean <- df %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+#  Delete no Owner sample and select home_country_is_MSP samples
+# ==========================
+df_fdi <- df_clean %>%
+    filter(country_is_FDI==1) %>%
+  filter(`home_country_is_MSP`==1)
+
+cat("Number of non-MSP samples:", nrow(df_fdi), "\n")
+
+# ==========================
+# extract 17 variables
+# ==========================
+
+data <- df_fdi %>%
+  dplyr::select(
+    `Owner Country/Region`,
+    `Owner Name`,
+    Mine,
+    `Development Stage`,
+    `Mine Type`,
+    `Commodity Count`,
+    `GDP_home`,
+    `GDP_host`,
+    `EconomicFreedom_home`,
+    `EconomicFreedom_host`,
+    `Governance_home`,
+    `Governance_host`,
+    `GeopoliticalRisk_home`,
+    `GeopoliticalRisk_host`,
+    `Ideal Point Distance`,
+    `Natural Resource Rent_home`,
+    `Natural Resource Rent_host`,
+    `PolicyIntensity_home`,
+    `PolicyIntensity_host`,
+    `Demand_home`,
+    `Demand_host`,
+    `Reserve Share_home`,
+    `Reserve Share_host`,
+    `Return on Equity`,
+    `Asset-Liability Ratio`,
+    `Market Capitilization`,
+    `Total assets`,
+    `Total Operating Revenue`,
+    `Total Liability`
+  )
+
+dim(data)
+
+write.xlsx(
+  data,
+  "..\\..\\Data\\temp\\4.Model\\model2\\msp\\msp-null-value.xlsx",
+  overwrite = TRUE
+)
+```
+
+
+# MICE for model2-msp
+```{r}
+# Multiple imputation by chained equations
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+library(rstudioapi)
+
+# ==========================
+# 1️⃣ Read processed.xlsx
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- suppressWarnings(
+  read_excel("..//..//Data//temp//4.Model//model2//msp//msp-null-value.xlsx")
+)
+
+# ==========================
+# 2️⃣ Get rid of NA value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+data <- data %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Defination
+# ==========================
+country_var <- "Owner Country/Region"
+firm_var <- "Owner Name"
+
+country_level_vars <- c(
+  "GDP_home",
+  "EconomicFreedom_home",
+  "Governance_home",
+  "GeopoliticalRisk_home",
+  "Ideal Point Distance",
+  "Natural Resource Rent_home",
+  "PolicyIntensity_home",
+  "Demand_home",
+  "Reserve Share_home",
+    "GDP_host",
+  "EconomicFreedom_host",
+  "Governance_host",
+  "GeopoliticalRisk_host",
+  "Natural Resource Rent_host",
+  "PolicyIntensity_host",
+  "Demand_host",
+  "Reserve Share_host"
+)
+
+firm_level_vars <- c(
+  "Return on Equity",
+  "Asset-Liability Ratio",
+  "Market Capitilization",
+  "Total assets",
+  "Total Operating Revenue",
+  "Total Liability"
+)
+
+other_vars <- c(
+  "Development Stage",
+  "Mine",
+  "Commodity Count",
+  "Mine Type"
+)
+
+# ==========================
+# 4️⃣ Clean data
+# ==========================
+num_vars <- c(country_level_vars, firm_level_vars, "Commodity Count","Mine Type")
+
+for (v in num_vars) {
+  if (v %in% names(data)) {
+    if (is.character(data[[v]])) {
+      data[[v]] <- data[[v]] %>%
+        str_replace_all(",", "") %>%
+        str_trim()
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    } else {
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    }
+  }
+}
+
+data[[country_var]] <- as.character(data[[country_var]])
+data[[firm_var]] <- as.character(data[[firm_var]])
+
+if ("Development Stage" %in% names(data)) data[["Development Stage"]] <- as.character(data[["Development Stage"]])
+if ("Mine" %in% names(data)) data[["Mine"]] <- as.character(data[["Mine"]])
+if ("Mine Type" %in% names(data)) data[["Mine Type"]] <- as.character(data[["Mine Type"]])
+
+data$.row_id <- seq_len(nrow(data))
+
+# ==============================================
+# 🔴 National-level variables - Only fill in blanks, do not overwrite existing data
+# ==============================================
+
+
+for (v in country_level_vars) {
+  g_mean <- mean(data[[v]], na.rm = TRUE) 
+  data[[v]] <- ifelse(is.na(data[[v]]), g_mean, data[[v]]) 
+  }
+
+
+# ==============================================
+# 🔴 Enterprise-level data - only extract non-empty values, do not average coverage
+# ==============================================
+firm_data <- data %>%
+  group_by(.data[[firm_var]]) %>%
+  summarise(
+    `Owner Country/Region`       = first(na.omit(`Owner Country/Region`)),
+    `Development Stage`              = first(na.omit(`Development Stage`)),
+    Mine                         = first(na.omit(Mine)),
+    `Commodity Count`            = mean(`Commodity Count`, na.rm = TRUE),
+    `Mine Type`                  = first(na.omit(`Mine Type`)),
+    across(all_of(country_level_vars), ~ first(na.omit(.x))),
+    across(all_of(firm_level_vars), ~ first(na.omit(.x))),
+    .groups = "drop"
+  )
+
+# ==============================================
+# 5️⃣ MICE Interpolation (only for filling in null values)
+# ==============================================
+mice_data <- firm_data
+for (v in names(mice_data)) {
+  if (is.character(mice_data[[v]])) mice_data[[v]] <- as.factor(mice_data[[v]])
+}
+
+bad_predictors <- c(
+  names(mice_data)[sapply(mice_data, function(x) all(is.na(x)))],
+  names(mice_data)[sapply(mice_data, function(x) length(unique(na.omit(x))) <= 1)]
+)
+
+ini <- mice(mice_data, maxit = 0, printFlag = F)
+meth <- ini$method
+pred <- ini$predictorMatrix
+meth[] <- ""
+pred[,] <- 0
+
+for (v in firm_level_vars) {
+  if (v %in% names(mice_data) && !all(is.na(mice_data[[v]]))) {
+    meth[v] <- "cart"
+  }
+}
+
+predictors <- setdiff(
+  c(country_var, other_vars, country_level_vars),
+  c(bad_predictors, firm_var)
+)
+
+for (v in firm_level_vars) {
+  if (meth[v] == "cart") pred[v, predictors] <- 1
+  pred[v, v] <- 0
+}
+
+imp <- mice(mice_data, m = 1, maxit = 10, method = meth, predictorMatrix = pred, seed = 123, printFlag = T)
+firm_imputed <- complete(imp, 1)
+
+
+for (v in firm_level_vars) {
+  if (v %in% names(firm_imputed)) {
+    mu <- mean(firm_imputed[[v]], na.rm = T)
+    firm_imputed[[v]] <- ifelse(is.na(firm_imputed[[v]]), mu, firm_imputed[[v]])
+  }
+}
+
+
+firm_fill <- firm_imputed %>% select(all_of(c(firm_var, firm_level_vars)))
+
+data_final <- data %>%
+  select(-all_of(firm_level_vars)) %>%
+  left_join(firm_fill, by = firm_var)
+
+for (v in firm_level_vars) {
+  data_final[[v]] <- ifelse(is.na(data[[v]]), data_final[[v]], data[[v]])
+}
+
+
+data_final <- data_final %>%
+  arrange(.row_id) %>%
+  select(-.row_id)
+
+
+cat("raw rows：", nrow(data), "\n")
+cat("final rows：", nrow(data_final), "\n")
+cat("\n The number of null values after interpolation：\n")
+print(sapply(data_final, function(x) sum(is.na(x))))
+
+
+write.xlsx(data_final, "..\\..\\Data\\temp\\4.Model\\model2\\msp\\msp_add_null_value.xlsx", overwrite = T)
+```
+
+# Remove collinearity and insignificant variables for model2-msp
+```{r}
+
+library(readxl)
+library(writexl)
+library(caret)   
+library(dplyr)
+
+
+file_path <- "..\\..\\Data\\temp\\4.Model\\model2\\msp\\msp_add_null_value.xlsx"
+data_raw <- read_excel(file_path)
+
+
+data <- data_raw[, -c(1,2,3)]
+dim(data)
+
+
+y <- data[[1]]  
+x_vars <- data[-1] 
+
+
+y <- as.numeric(data[[1]])
+x_vars <- data[-1] %>% mutate(across(everything(), as.numeric))
+
+
+cat("The number of X variables：", ncol(x_vars), "\n")
+
+# =====================
+# 4. Step 1: Remove highly correlated variables cor > 0.9
+# =====================
+cat("\n==================================\n")
+cat("Step 1: Remove highly correlated variables（cor > 0.8）\n")
+cat("==================================\n")
+
+cor_mat <- cor(x_vars, use = "pairwise.complete.obs")
+high_cor_idx <- findCorrelation(cor_mat, cutoff = 0.8, verbose = TRUE)
+
+removed_cor_vars <- c()
+if(length(high_cor_idx) > 0){
+  removed_cor_vars <- colnames(x_vars)[high_cor_idx]
+  x_vars <- x_vars[, -high_cor_idx]
+}
+
+cat("Removed highly correlated variables：\n")
+print(removed_cor_vars)
+cat("The remained X：", ncol(x_vars), "\n")
+
+# =====================
+# 5. Step 2: Remove insignificant variables p >= 0.05
+# =====================
+cat("\n==================================\n")
+cat("Step 2: Remove insignificant variables（p < 0.05）\n")
+cat("==================================\n")
+
+cor_test_results <- sapply(names(x_vars), function(var) {
+  test <- cor.test(y, x_vars[[var]], method = "pearson")
+  c(cor = test$estimate, p.value = test$p.value)
+})
+cor_test_results
+cor_df <- as.data.frame(t(cor_test_results))
+cor_df$variable <- rownames(cor_df)
+rownames(cor_df) <- NULL
+
+sig_vars <- cor_df %>% filter(p.value < 0.05)
+nonsig_vars <- cor_df %>% filter(p.value >= 0.05)
+
+cat("removed insignificant variables：\n")
+print(nonsig_vars$variable)
+
+cat("Retained the significant variables：\n")
+print(sig_vars$variable)
+
+
+filtered_data <- cbind(y, x_vars[, sig_vars$variable, drop=FALSE])
+colnames(filtered_data)[1] <- colnames(data)[1] 
+
+# =====================
+# 6. output
+# =====================
+out_path <- "..\\..\\Data\\use\\2.Model\\3.Model2_difference_preference\\msp_filtered_data.xlsx"
+write_xlsx(filtered_data, out_path)
+
+
+```
+
+
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+# Data collection for model2-nonmsp
+```{r}
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+
+
+df <- suppressWarnings(
+  read_excel("..//..//Data//use//all-owner-records-combined.xlsx")
+)
+
+# ==========================
+# removed missing values
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+df_clean <- df %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+#  Delete no Owner sample and select home_country_is_MSP samples
+# ==========================
+df_fdi <- df_clean %>%
+    filter(country_is_FDI==1) %>%
+  filter(`home_country_is_MSP`==0)
+
+cat("Number of non-MSP samples:", nrow(df_fdi), "\n")
+
+
+data <- df_fdi %>%
+  dplyr::select(
+    `Owner Country/Region`,
+    `Owner Name`,
+    Mine,
+    `Development Stage`,
+    `Mine Type`,
+    `Commodity Count`,
+    `GDP_home`,
+    `GDP_host`,
+    `EconomicFreedom_home`,
+    `EconomicFreedom_host`,
+    `Governance_home`,
+    `Governance_host`,
+    `GeopoliticalRisk_home`,
+    `GeopoliticalRisk_host`,
+    `Ideal Point Distance`,
+    `Natural Resource Rent_home`,
+    `Natural Resource Rent_host`,
+    `PolicyIntensity_home`,
+    `PolicyIntensity_host`,
+    `Demand_home`,
+    `Demand_host`,
+    `Reserve Share_home`,
+    `Reserve Share_host`,
+    `Return on Equity`,
+    `Asset-Liability Ratio`,
+    `Market Capitilization`,
+    `Total assets`,
+    `Total Operating Revenue`,
+    `Total Liability`
+  )
+
+dim(data)
+
+write.xlsx(
+  data,
+  "..\\..\\Data\\temp\\4.Model\\model2\\nonmsp\\nonmsp-null-value.xlsx",
+  overwrite = TRUE
+)
+```
+
+
+
+# MICE for model2-nonmsp
+```{r}
+# Multiple imputation by chained equations
+
+library(readxl)
+library(dplyr)
+library(stringr)
+library(openxlsx)
+library(mice)
+library(rstudioapi)
+
+# ==========================
+# 1️⃣ Read processed.xlsx
+# ==========================
+setwd(dirname(rstudioapi::getActiveDocumentContext()$path))
+data <- suppressWarnings(
+  read_excel("..//..//Data//temp//4.Model//model2//nonmsp//nonmsp-null-value.xlsx")
+)
+
+# ==========================
+# 2️⃣ Get rid of NA value
+# ==========================
+na_strings <- c(
+  "N/A", "#N/A", "#N/A N/A",
+  "#N/A Field Not Applicable",
+  "NA", ""
+)
+
+data <- data %>%
+  mutate(across(everything(), ~ ifelse(. %in% na_strings, NA, .)))
+
+# ==========================
+# 3️⃣ Defination
+# ==========================
+country_var <- "Owner Country/Region"
+firm_var <- "Owner Name"
+
+country_level_vars <- c(
+  "GDP_home",
+  "EconomicFreedom_home",
+  "Governance_home",
+  "GeopoliticalRisk_home",
+  "Ideal Point Distance",
+  "Natural Resource Rent_home",
+  "PolicyIntensity_home",
+  "Demand_home",
+  "Reserve Share_home",
+    "GDP_host",
+  "EconomicFreedom_host",
+  "Governance_host",
+  "GeopoliticalRisk_host",
+  "Natural Resource Rent_host",
+  "PolicyIntensity_host",
+  "Demand_host",
+  "Reserve Share_host"
+)
+
+firm_level_vars <- c(
+  "Return on Equity",
+  "Asset-Liability Ratio",
+  "Market Capitilization",
+  "Total assets",
+  "Total Operating Revenue",
+  "Total Liability"
+)
+
+other_vars <- c(
+  "Development Stage",
+  "Mine",
+  "Commodity Count",
+  "Mine Type"
+)
+
+# ==========================
+# 4️⃣ Clean data
+# ==========================
+num_vars <- c(country_level_vars, firm_level_vars, "Commodity Count","Mine Type")
+
+for (v in num_vars) {
+  if (v %in% names(data)) {
+    if (is.character(data[[v]])) {
+      data[[v]] <- data[[v]] %>%
+        str_replace_all(",", "") %>%
+        str_trim()
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    } else {
+      suppressWarnings(data[[v]] <- as.numeric(data[[v]]))
+    }
+  }
+}
+
+data[[country_var]] <- as.character(data[[country_var]])
+data[[firm_var]] <- as.character(data[[firm_var]])
+
+if ("Development Stage" %in% names(data)) data[["Development Stage"]] <- as.character(data[["Development Stage"]])
+if ("Mine" %in% names(data)) data[["Mine"]] <- as.character(data[["Mine"]])
+if ("Mine Type" %in% names(data)) data[["Mine Type"]] <- as.character(data[["Mine Type"]])
+
+data$.row_id <- seq_len(nrow(data))
+
+# ==============================================
+# 🔴 National-level variables - Only fill in blanks, do not overwrite existing data
+# ==============================================
+
+for (v in country_level_vars) {
+  g_mean <- mean(data[[v]], na.rm = TRUE) 
+  data[[v]] <- ifelse(is.na(data[[v]]), g_mean, data[[v]]) 
+  }
+
+
+# ==============================================
+# 🔴 Enterprise-level data - only extract non-empty values, do not average coverage
+# ==============================================
+firm_data <- data %>%
+  group_by(.data[[firm_var]]) %>%
+  summarise(
+    `Owner Country/Region`       = first(na.omit(`Owner Country/Region`)),
+    `Development Stage`              = first(na.omit(`Development Stage`)),
+    Mine                         = first(na.omit(Mine)),
+    `Commodity Count`            = mean(`Commodity Count`, na.rm = TRUE),
+    `Mine Type`                  = first(na.omit(`Mine Type`)),
+    across(all_of(country_level_vars), ~ first(na.omit(.x))),
+    across(all_of(firm_level_vars), ~ first(na.omit(.x))),
+    .groups = "drop"
+  )
+
+# ==============================================
+# 5️⃣ MICE Interpolation (only for filling in null values)
+# ==============================================
+mice_data <- firm_data
+for (v in names(mice_data)) {
+  if (is.character(mice_data[[v]])) mice_data[[v]] <- as.factor(mice_data[[v]])
+}
+
+bad_predictors <- c(
+  names(mice_data)[sapply(mice_data, function(x) all(is.na(x)))],
+  names(mice_data)[sapply(mice_data, function(x) length(unique(na.omit(x))) <= 1)]
+)
+
+ini <- mice(mice_data, maxit = 0, printFlag = F)
+meth <- ini$method
+pred <- ini$predictorMatrix
+meth[] <- ""
+pred[,] <- 0
+
+for (v in firm_level_vars) {
+  if (v %in% names(mice_data) && !all(is.na(mice_data[[v]]))) {
+    meth[v] <- "cart"
+  }
+}
+
+predictors <- setdiff(
+  c(country_var, other_vars, country_level_vars),
+  c(bad_predictors, firm_var)
+)
+
+for (v in firm_level_vars) {
+  if (meth[v] == "cart") pred[v, predictors] <- 1
+  pred[v, v] <- 0
+}
+
+imp <- mice(mice_data, m = 1, maxit = 10, method = meth, predictorMatrix = pred, seed = 123, printFlag = T)
+firm_imputed <- complete(imp, 1)
+
+
+for (v in firm_level_vars) {
+  if (v %in% names(firm_imputed)) {
+    mu <- mean(firm_imputed[[v]], na.rm = T)
+    firm_imputed[[v]] <- ifelse(is.na(firm_imputed[[v]]), mu, firm_imputed[[v]])
+  }
+}
+
+
+firm_fill <- firm_imputed %>% select(all_of(c(firm_var, firm_level_vars)))
+
+data_final <- data %>%
+  select(-all_of(firm_level_vars)) %>%
+  left_join(firm_fill, by = firm_var)
+
+for (v in firm_level_vars) {
+  data_final[[v]] <- ifelse(is.na(data[[v]]), data_final[[v]], data[[v]])
+}
+
+
+data_final <- data_final %>%
+  arrange(.row_id) %>%
+  select(-.row_id)
+
+
+cat("raw rows：", nrow(data), "\n")
+cat("final rows：", nrow(data_final), "\n")
+cat("\n The number of null values after interpolation：\n")
+print(sapply(data_final, function(x) sum(is.na(x))))
+
+
+write.xlsx(data_final, "..\\..\\Data\\temp\\4.Model\\model2\\nonmsp\\nonmsp_add_null_value.xlsx", overwrite = T)
+```
+
+# Remove collinearity and insignificant variables for model2-nonmsp
+```{r}
+
+library(readxl)
+library(writexl)
+library(caret)    # findCorrelation
+library(dplyr)
+
+
+file_path <- "..\\..\\Data\\temp\\4.Model\\model2\\nonmsp\\nonmsp_add_null_value.xlsx"
+data_raw <- read_excel(file_path)
+
+
+data <- data_raw[, -c(1,2,3)]
+dim(data)
+
+
+y <- data[[1]]   
+x_vars <- data[-1] 
+
+
+y <- as.numeric(data[[1]])
+x_vars <- data[-1] %>% mutate(across(everything(), as.numeric))
+
+
+cat("The number of X", ncol(x_vars), "\n")
+
+# =====================
+# 4. Step 1: Remove highly correlated variables cor > 0.9
+# =====================
+cat("\n==================================\n")
+cat("Step 1: Remove highly correlated variables（cor > 0.8）\n")
+cat("==================================\n")
+
+cor_mat <- cor(x_vars, use = "pairwise.complete.obs")
+high_cor_idx <- findCorrelation(cor_mat, cutoff = 0.8, verbose = TRUE)
+
+removed_cor_vars <- c()
+if(length(high_cor_idx) > 0){
+  removed_cor_vars <- colnames(x_vars)[high_cor_idx]
+  x_vars <- x_vars[, -high_cor_idx]
+}
+
+cat("Removed highly correlated variables：\n")
+print(removed_cor_vars)
+cat("Remained X：", ncol(x_vars), "\n")
+
+# =====================
+# 5. Step 2: Remove insignificant variables p >= 0.05
+# =====================
+cat("\n==================================\n")
+cat("Step 2: Remove insignificant variable（p < 0.05）\n")
+cat("==================================\n")
+
+cor_test_results <- sapply(names(x_vars), function(var) {
+  test <- cor.test(y, x_vars[[var]], method = "pearson")
+  c(cor = test$estimate, p.value = test$p.value)
+})
+cor_test_results
+cor_df <- as.data.frame(t(cor_test_results))
+cor_df$variable <- rownames(cor_df)
+rownames(cor_df) <- NULL
+
+
+sig_vars <- cor_df %>% filter(p.value < 0.05)
+nonsig_vars <- cor_df %>% filter(p.value >= 0.05)
+
+cat("Removed insignificant variable：\n")
+print(nonsig_vars$variable)
+
+cat("Final retained the significant variables：\n")
+print(sig_vars$variable)
+
+
+filtered_data <- cbind(y, x_vars[, sig_vars$variable, drop=FALSE])
+colnames(filtered_data)[1] <- colnames(data)[1]  
+
+
+out_path <- "..\\..\\Data\\use\\2.Model\\3.Model2_difference_preference\\nonmsp_filtered_data.xlsx"
+write_xlsx(filtered_data, out_path)
+
+
+```
+
+

@@ -1,0 +1,94 @@
+---
+title: Data preparation for the robustness check of "Which type of countries does the MSP country tend to invest in?"
+output: html_notebook
+
+---
+
+# Add null values with average value
+```{r}
+data <- read.csv("..\\..\\Data\\use\\Robustness\\invest_which_country.csv")
+  
+
+  na_strings <- c("#N/A", "#N/A N/A", "#N/A Field Not Applicable", "..")
+  
+  data[data %in% na_strings] <- NA
+  
+  data <- data %>%
+    mutate(across(everything(), ~ suppressWarnings(as.numeric(.))))
+  
+
+  num_data <- data[sapply(data, is.numeric)]
+  
+
+  num_data_filled <- num_data %>%
+    mutate(across(everything(), ~ ifelse(is.na(.), mean(., na.rm = TRUE), .)))
+  cor_mat <- cor(num_data_filled, use = "pairwise.complete.obs")
+  
+  high_cor_idx <- findCorrelation(cor_mat, cutoff = 0.9, verbose = TRUE)
+  
+  if(length(high_cor_idx) > 0){
+    data <- data[, -high_cor_idx]
+  }
+  removed_cols <- colnames(num_data_filled)[high_cor_idx]
+  removed_cols
+  
+  set.seed(123)
+  pred <- make.predictorMatrix(data)
+  pred[,1] <- 0
+
+  imp <- mice(
+    data,
+    m = 5,
+    method = "mean",
+    predictorMatrix = pred,
+    maxit = 20,
+    seed = 123,
+    printFlag = FALSE
+  )
+  
+  data_filled <- complete(imp, 1)
+  
+
+  write.csv(data_filled,
+            "..\\..\\Data\\use\\Robustness\\invest_which_country1.csv",
+            row.names = FALSE)
+```
+
+
+# Remove insignificant variables
+```{r}
+
+  data <- read.csv("..\\..\\Data\\use\\Robustness\\invest_which_country1.csv")
+  
+
+  y <- data[[1]]
+  x_vars <- data[-1]
+  
+
+  cor_test_results <- sapply(names(x_vars), function(var) {
+    test <- cor.test(y, x_vars[[var]], method = "pearson")
+    c(cor = test$estimate, p.value = test$p.value)
+  })
+  
+  cor_df <- as.data.frame(t(cor_test_results))
+  cor_df$variable <- rownames(cor_df)
+  rownames(cor_df) <- NULL
+  
+  sig_vars <- cor_df %>% filter(p.value < 0.05)
+  
+  cat("Significant variables：\n")
+  print(sig_vars$variable)
+
+  nonsig_vars <- cor_df %>% filter(p.value >= 0.05)
+  
+  cat("Nonsignificant variables：\n")
+  print(nonsig_vars$variable)
+  
+  
+  filtered_data <- data %>% dplyr::select(c(1, sig_vars$variable))
+  
+  head(filtered_data)
+  
+  write_csv(filtered_data, "..\\..\\Data\\use\\Robustness\\invest_filtered_data1.csv")
+```
+
